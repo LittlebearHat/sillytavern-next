@@ -77,7 +77,7 @@ export function getLanguageModel(
       return createOpenAI({
         apiKey: config.apiKey,
         baseURL: config.baseURL,
-      })(modelId);
+      }).chat(modelId);
 
     // 所有 OpenAI-compatible 提供商
     default: {
@@ -91,7 +91,7 @@ export function getLanguageModel(
         apiKey: config.apiKey,
         baseURL,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
-      })(modelId);
+      }).chat(modelId);
     }
   }
 }
