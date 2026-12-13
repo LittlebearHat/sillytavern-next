@@ -15,6 +15,18 @@
 > - 新增 schema 字段优先使用「带默认值的可空列」，避免破坏旧数据
 > - 涉及数据迁移脚本时，需在 PR 描述中写明回滚指引
 
+## [0.3.0](https://github.com/LittlebearHat/sillytavern-next/compare/v0.2.2...v0.3.0) (2026-12-13)
+
+
+### ✨ 新增 (Features)
+
+* 完善酒馆与类脑全生态兼容、插件系统、防复读与PC沉浸阅读体验 ([01cf676](https://github.com/LittlebearHat/sillytavern-next/commit/01cf67604a93981af8f4376e7426fbaf5fa61cda))
+
+
+### 🐛 修复 (Bug Fixes)
+
+* 使用 chat 接口创建 OpenAI 及兼容提供商模型 ([d7b5156](https://github.com/LittlebearHat/sillytavern-next/commit/d7b51568bbfb0a02b8d69dda02bd62e890fe558c))
+
 ## [0.2.2](https://github.com/LittlebearHat/sillytavern-next/compare/v0.2.1...v0.2.2) (2026-05-26)
 
 
