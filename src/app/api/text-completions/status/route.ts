@@ -1,6 +1,7 @@
 import { auth } from "@/lib/auth";
 import { NextRequest } from "next/server";
 import { TEXTGEN_TYPES, type TextGenType } from "@/types/textgen";
+import { formatNetworkError, normalizeApiKey } from "@/lib/ai/connection-utils";
 
 /**
  * 探测后端可达性 + 模型/能力
@@ -23,8 +24,9 @@ export async function GET(req: NextRequest) {
     .replace(/\/v1\/?$/, "")
     .replace(/\/$/, "");
 
-  const headers: Record<string, string> = apiKey
-    ? { Authorization: `Bearer ${apiKey}` }
+  const cleanKey = normalizeApiKey(apiKey);
+  const headers: Record<string, string> = cleanKey
+    ? { Authorization: `Bearer ${cleanKey}` }
     : {};
 
   let url = `${base}/v1/models`;
@@ -39,7 +41,7 @@ export async function GET(req: NextRequest) {
   } catch (err) {
     return Response.json({
       ok: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: formatNetworkError(err, url),
     });
   }
 }

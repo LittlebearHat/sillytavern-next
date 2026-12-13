@@ -1,0 +1,56 @@
+[
+  {
+    "id": "ody-strip-think-prompt",
+    "scriptName": "【类脑】移除旧思维链（Prompt-Only）",
+    "findRegex": "/<think>[\\s\\S]*?<\\/think>/gi",
+    "replaceString": "",
+    "trimStrings": [],
+    "placement": [
+      2
+    ],
+    "disabled": false,
+    "markdownOnly": false,
+    "promptOnly": true,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": 1,
+    "maxDepth": null
+  },
+  {
+    "id": "ody-strip-old-status-prompt",
+    "scriptName": "【类脑】隐藏旧楼层状态栏省Token（Prompt-Only, minDepth=2）",
+    "findRegex": "/<status>[\\s\\S]*?<\\/status>/gi",
+    "replaceString": "",
+    "trimStrings": [],
+    "placement": [
+      2
+    ],
+    "disabled": false,
+    "markdownOnly": false,
+    "promptOnly": true,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": 2,
+    "maxDepth": null
+  },
+  {
+    "id": "ody-render-status-card",
+    "scriptName": "【类脑】状态栏渲染为前端互动面板（Markdown-Only）",
+    "findRegex": "/<status>([\\s\\S]*?)<\\/status>/gi",
+    "replaceString": "<!DOCTYPE html><html><head><style>.card{border:1px solid var(--SmartThemeBorderColor);border-radius:10px;padding:12px;background:rgba(30,30,45,.75)}h4{margin:0 0 8px;color:var(--SmartThemeEmColor)}</style></head><body><div class=\"card\"><h4>⚔️ 角色状态面板 ({{char}} · {{user}})</h4><pre>$1</pre><button onclick=\"TavernHelper.triggerSlash('/roll 1d20 | /echo 检定:{{pipe}}')\">🎲 发起检定</button></div><script>window.addEventListener('load',()=>{if(window.TavernHelper){console.log('MVU Ready');}});</script></body></html>",
+    "trimStrings": [
+      "<status>",
+      "</status>"
+    ],
+    "placement": [
+      2
+    ],
+    "disabled": false,
+    "markdownOnly": true,
+    "promptOnly": false,
+    "runOnEdit": false,
+    "substituteRegex": 0,
+    "minDepth": null,
+    "maxDepth": null
+  }
+]

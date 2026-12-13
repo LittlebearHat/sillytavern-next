@@ -237,3 +237,73 @@ export const contextTemplates = sqliteTable("context_templates", {
   content: text("content").notNull(), // story_string template
   createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
 });
+
+// ========================
+// 正则脚本表 (对齐 SillyTavern Regex Extension)
+// ========================
+export const regexScripts = sqliteTable("regex_scripts", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().references(() => users.id),
+  /** null 表示全局正则，非空表示绑定特定角色 */
+  characterId: text("character_id").references(() => characters.id, { onDelete: "cascade" }),
+  scriptName: text("script_name").notNull(),
+  findRegex: text("find_regex").notNull(),
+  replaceString: text("replace_string").default(""),
+  /** JSON: string[] */
+  trimStrings: text("trim_strings").default("[]"),
+  /** JSON: number[] (1=USER_INPUT, 2=AI_OUTPUT, 3=SLASH_COMMAND, 5=WORLD_INFO, 6=REASONING) */
+  placement: text("placement").default("[2]"),
+  disabled: integer("disabled", { mode: "boolean" }).default(false),
+  markdownOnly: integer("markdown_only", { mode: "boolean" }).default(false),
+  promptOnly: integer("prompt_only", { mode: "boolean" }).default(false),
+  runOnEdit: integer("run_on_edit", { mode: "boolean" }).default(false),
+  /** 0=NONE, 1=RAW, 2=ESCAPED */
+  substituteRegex: integer("substitute_regex").default(0),
+  minDepth: integer("min_depth"),
+  maxDepth: integer("max_depth"),
+  sortOrder: integer("sort_order").default(0),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});
+
+// ========================
+// 快速回复集合表 (对齐 SillyTavern Quick Replies v2)
+// ========================
+export const quickReplies = sqliteTable("quick_replies", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().references(() => users.id),
+  characterId: text("character_id").references(() => characters.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  /** JSON: QuickReplyEntry[] */
+  entries: text("entries").notNull().default("[]"),
+  isGlobal: integer("is_global", { mode: "boolean" }).default(true),
+  enabled: integer("enabled", { mode: "boolean" }).default(true),
+  createdAt: integer("created_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});
+
+// ========================
+// 插件/扩展注册表 (支持内置 / 原生插件 / ST Compat 插件)
+// ========================
+export const extensions = sqliteTable("extensions", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().references(() => users.id),
+  /** 唯一标识 slug（对应 data/extensions/<slug>） */
+  name: text("name").notNull(),
+  displayName: text("display_name").notNull(),
+  version: text("version").default("1.0.0"),
+  author: text("author").default(""),
+  description: text("description").default(""),
+  sourceUrl: text("source_url").default(""),
+  /** 'builtin' | 'native' | 'st_compat' */
+  type: text("type").notNull().default("st_compat"),
+  /** JSON: manifest.json 原文 */
+  manifest: text("manifest").default("{}"),
+  /** 安装目录（相对 data/extensions） */
+  installPath: text("install_path").default(""),
+  enabled: integer("enabled", { mode: "boolean" }).default(true),
+  /** JSON: 插件持久化配置 */
+  settings: text("settings").default("{}"),
+  installedAt: integer("installed_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).$defaultFn(() => new Date()),
+});

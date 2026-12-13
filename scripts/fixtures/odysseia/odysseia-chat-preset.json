@@ -1,0 +1,151 @@
+{
+  "name": "【类脑】星穹沉浸文风预设 v2",
+  "chat_completion_source": "claude",
+  "temperature": 0.92,
+  "top_p": 0.95,
+  "top_k": 40,
+  "frequency_penalty": 0.1,
+  "presence_penalty": 0.15,
+  "openai_max_context": 32768,
+  "openai_max_tokens": 4096,
+  "seed": -1,
+  "stream_openai": true,
+  "squash_system_messages": false,
+  "prompt_post_processing": "semi",
+  "assistant_prefill": "<think>\n让我先核对角色状态与当前好感度：",
+  "prompts": [
+    {
+      "identifier": "main",
+      "name": "主提示词 (Main)",
+      "role": "system",
+      "system_prompt": true,
+      "content": "{{// 类脑预设注释，这段不该发给模型}}你是专业中文长篇奇幻小说作者。{{setvar::preset_loaded::yes}}"
+    },
+    {
+      "identifier": "worldInfoBefore",
+      "name": "世界书 (前)",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "personaDescription",
+      "name": "Persona",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "charDescription",
+      "name": "角色描述",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "charPersonality",
+      "name": "角色性格",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "scenario",
+      "name": "场景",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "worldInfoAfter",
+      "name": "世界书 (后)",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "dialogueExamples",
+      "name": "示例对话",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "ody_outlet_combat",
+      "name": "【类脑】战斗规则 Outlet 槽位",
+      "role": "system",
+      "content": "{{outlet::combat_rules}}",
+      "injection_position": 0
+    },
+    {
+      "identifier": "chatHistory",
+      "name": "聊天历史",
+      "role": "system",
+      "marker": true
+    },
+    {
+      "identifier": "ody_depth_style",
+      "name": "【类脑】防复读深度提醒",
+      "role": "system",
+      "content": "【防复读】当前天气：{{pick::晴朗,微雨,星夜}}；严禁复述上一轮描写。",
+      "injection_position": 1,
+      "injection_depth": 1,
+      "injection_order": 90
+    },
+    {
+      "identifier": "jailbreak",
+      "name": "后置指令",
+      "role": "system",
+      "system_prompt": true,
+      "content": "保持沉浸感。"
+    }
+  ],
+  "prompt_order": [
+    {
+      "character_id": 100001,
+      "order": [
+        {
+          "identifier": "main",
+          "enabled": true
+        },
+        {
+          "identifier": "worldInfoBefore",
+          "enabled": true
+        },
+        {
+          "identifier": "personaDescription",
+          "enabled": true
+        },
+        {
+          "identifier": "charDescription",
+          "enabled": true
+        },
+        {
+          "identifier": "charPersonality",
+          "enabled": true
+        },
+        {
+          "identifier": "scenario",
+          "enabled": true
+        },
+        {
+          "identifier": "worldInfoAfter",
+          "enabled": true
+        },
+        {
+          "identifier": "dialogueExamples",
+          "enabled": true
+        },
+        {
+          "identifier": "ody_outlet_combat",
+          "enabled": true
+        },
+        {
+          "identifier": "chatHistory",
+          "enabled": true
+        },
+        {
+          "identifier": "ody_depth_style",
+          "enabled": true
+        },
+        {
+          "identifier": "jailbreak",
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}

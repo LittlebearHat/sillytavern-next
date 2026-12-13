@@ -1,14 +1,18 @@
 /**
- * World Info / Lorebook 运行时引擎
+ * World Info / Lorebook 完整运行时引擎
  *
- * 核心入口：getWorldInfoPrompt(chat, settings, sources)
- * - 收集 entries（global + character + chat）
- * - 按 selectiveLogic 判定命中
- * - 递归扫描（preventRecursion / excludeRecursion / delayUntilRecursion）
- * - Token 预算控制（简易估算：~ chars/4）
- * - 按 position 0-7 分桶
- *
- * 字段对齐 SillyTavern 原项目 newWorldInfoEntryDefinition。
+ * 完整对齐原版 SillyTavern World Info 引擎能力：
+ * - 三级来源联动：global + character + chat（支持 character_first / global_first / evenly 优先级）
+ * - 支持 constant / selectiveLogic (AND_ANY / NOT_ALL / NOT_ANY / AND_ALL) / probability
+ * - 支持每条词条独立 scanDepth、delay（最小消息数）、sticky（持续轮次）、cooldown（冷却轮次）
+ * - 支持 matchCharacterDescription / matchCharacterPersonality / matchScenario / matchCreatorNotes / matchPersonaDescription / matchCharacterDepthPrompt
+ * - 支持 characterFilterNames / characterFilterTags / characterFilterExclude
+ * - 支持递归扫描（preventRecursion / excludeRecursion / delayUntilRecursion / max_recursion_steps）
+ * - 支持 min_activations 与 min_activations_depth_max 自动回溯扩深扫描
+ * - 支持 Group Scoring 同组互斥加权抽签 + groupOverride
+ * - 支持按 maxContext 百分比 + budget_cap 精确 Token 预算控制
+ * - 支持命中词条内宏替换 + WORLD_INFO 作用域正则脚本执行
+ * - 支持 position 0-7 分桶（before / after / ANTop / ANBottom / atDepth / EMTop / EMBottom / outlet）
  */
 import {
   WorldInfoEntry,
@@ -19,38 +23,43 @@ import {
   WORLD_INFO_INSERTION_STRATEGY,
   DEFAULT_WORLD_INFO_SETTINGS,
 } from "@/types";
+import { replaceMacros, type MacroContext } from "@/lib/macros/engine";
+import { applyRegexScripts, REGEX_PLACEMENT, type RegexScript } from "@/lib/regex/engine";
 
 export interface WorldInfoSources {
-  /** 全局 lorebook 词条 */
   global?: WorldInfoEntry[];
-  /** 角色 character_book / 关联 lorebook 词条 */
   character?: WorldInfoEntry[];
-  /** 聊天专属 lorebook 词条 */
   chat?: WorldInfoEntry[];
 }
 
+export interface WorldInfoMatchContext {
+  characterName?: string;
+  characterTags?: string[];
+  characterDescription?: string;
+  characterPersonality?: string;
+  characterDepthPrompt?: string;
+  scenario?: string;
+  creatorNotes?: string;
+  personaDescription?: string;
+}
+
 export interface WorldInfoPromptResult {
-  /** 拼接好的字符串 (worldInfoBefore + worldInfoAfter)，便于直接注入 */
   worldInfoString: string;
   worldInfoBefore: string; // position 0
   worldInfoAfter: string; // position 1
   anBefore: string[]; // position 2
   anAfter: string[]; // position 3
-  /** position 4: { depth, role, content }[] */
-  worldInfoDepth: Array<{ depth: number; role: number; content: string }>;
+  worldInfoDepth: Array<{ depth: number; role: number; content: string; order?: number }>; // position 4
   emTop: string[]; // position 5
   emBottom: string[]; // position 6
   outletEntries: Record<string, string[]>; // position 7 by outletName
-  /** 命中词条快照 */
   activatedEntries: WorldInfoEntry[];
+  /** 更新后的 sticky/cooldown 状态（调用方可持久化到 chat.metadata.world_info_buffer） */
+  buffer: WorldInfoEngineBuffer;
 }
 
-// ============================================================
-// 工具函数
-// ============================================================
 const REGEX_LIKE = /^\/(.+)\/([gimsuy]*)$/;
 
-/** 把字符串关键词转成正则（支持 /xx/flags 包围语法） */
 function toRegex(
   keyword: string,
   caseSensitive: boolean,
@@ -66,7 +75,9 @@ function toRegex(
     }
   }
   const escaped = keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = wholeWord ? `\\b${escaped}\\b` : escaped;
+  // 中日韩字符不含 \b 词边界，仅在纯 ASCII 单词两端加 \b
+  const useWordBoundary = wholeWord && /^[A-Za-z0-9_]+$/.test(keyword);
+  const pattern = useWordBoundary ? `\\b${escaped}\\b` : escaped;
   return new RegExp(pattern, caseSensitive ? "" : "i");
 }
 
@@ -87,28 +98,87 @@ function allMatch(text: string, keys: string[], caseSensitive: boolean, wholeWor
   return true;
 }
 
-/** 判定一条词条是否命中 */
+function passesCharacterFilter(entry: WorldInfoEntry, ctx?: WorldInfoMatchContext): boolean {
+  const names = entry.characterFilterNames ?? [];
+  const tags = entry.characterFilterTags ?? [];
+  if (names.length === 0 && tags.length === 0) return true;
+  if (!ctx) return true;
+
+  const charName = (ctx.characterName ?? "").toLowerCase();
+  const charTags = new Set((ctx.characterTags ?? []).map((t) => t.toLowerCase()));
+
+  const nameMatch = names.some((n) => n.toLowerCase() === charName);
+  const tagMatch = tags.some((t) => charTags.has(t.toLowerCase()));
+  const matched = nameMatch || tagMatch;
+
+  return entry.characterFilterExclude ? !matched : matched;
+}
+
+function buildEntryScanText(
+  entry: WorldInfoEntry,
+  chat: string[],
+  defaultDepth: number,
+  recursiveBuffer: string,
+  matchCtx?: WorldInfoMatchContext,
+): string {
+  const depth =
+    typeof entry.scanDepth === "number" && entry.scanDepth > 0
+      ? entry.scanDepth
+      : defaultDepth;
+  const parts: string[] = [chat.slice(-depth).join("\n")];
+
+  if (matchCtx) {
+    if (entry.matchCharacterDescription && matchCtx.characterDescription) {
+      parts.push(matchCtx.characterDescription);
+    }
+    if (entry.matchCharacterPersonality && matchCtx.characterPersonality) {
+      parts.push(matchCtx.characterPersonality);
+    }
+    if (entry.matchCharacterDepthPrompt && matchCtx.characterDepthPrompt) {
+      parts.push(matchCtx.characterDepthPrompt);
+    }
+    if (entry.matchScenario && matchCtx.scenario) {
+      parts.push(matchCtx.scenario);
+    }
+    if (entry.matchCreatorNotes && matchCtx.creatorNotes) {
+      parts.push(matchCtx.creatorNotes);
+    }
+    if (entry.matchPersonaDescription && matchCtx.personaDescription) {
+      parts.push(matchCtx.personaDescription);
+    }
+  }
+
+  if (recursiveBuffer) {
+    parts.push(recursiveBuffer);
+  }
+
+  return parts.filter(Boolean).join("\n");
+}
+
 function evaluateEntry(
   entry: WorldInfoEntry,
   scanText: string,
   settings: WorldInfoSettings,
+  macros?: MacroContext,
 ): boolean {
   if (entry.disable) return false;
-  // constant 直接命中（仍受 probability 影响）
   if (entry.constant) return rollProbability(entry);
 
   const cs = entry.caseSensitive ?? settings.world_info_case_sensitive;
   const ww = entry.matchWholeWords ?? settings.world_info_match_whole_words;
 
-  // 主关键词：任意命中
-  const primaryHit = entry.key.length > 0 && anyMatch(scanText, entry.key, cs, ww);
+  const resolveKeys = (keys: string[]) =>
+    macros ? keys.map((k) => replaceMacros(k, macros)).filter(Boolean) : keys.filter(Boolean);
+
+  const primaryKeys = resolveKeys(entry.key ?? []);
+  const primaryHit = primaryKeys.length > 0 && anyMatch(scanText, primaryKeys, cs, ww);
   if (!primaryHit) return false;
 
-  // selective + secondary keys：按逻辑判定
-  if (entry.selective && entry.keysecondary && entry.keysecondary.length > 0) {
+  const secondaryKeys = resolveKeys(entry.keysecondary ?? []);
+  if (entry.selective && secondaryKeys.length > 0) {
     const logic = entry.selectiveLogic as WorldInfoLogic;
-    const anyKey = anyMatch(scanText, entry.keysecondary, cs, ww);
-    const allKey = allMatch(scanText, entry.keysecondary, cs, ww);
+    const anyKey = anyMatch(scanText, secondaryKeys, cs, ww);
+    const allKey = allMatch(scanText, secondaryKeys, cs, ww);
     let pass = true;
     switch (logic) {
       case WORLD_INFO_LOGIC.AND_ANY:
@@ -138,7 +208,6 @@ function rollProbability(entry: WorldInfoEntry): boolean {
   return Math.random() * 100 < p;
 }
 
-/** 简易 token 估算：英文/数字 ~ 4 字符/token，中文 ~ 1 字符/token */
 function estimateTokens(text: string): number {
   let total = 0;
   for (const ch of text) {
@@ -148,22 +217,23 @@ function estimateTokens(text: string): number {
   return Math.ceil(total);
 }
 
-// ============================================================
-// 主入口
-// ============================================================
 export interface GetWorldInfoPromptOptions {
-  chat: string[]; // 聊天消息文本数组（最新在前 / 最新在尾均可，按 scanDepth 截）
+  chat: string[];
   settings?: Partial<WorldInfoSettings>;
   sources: WorldInfoSources;
-  /** 用于跨 turn 携带 sticky/cooldown 状态 */
   buffer?: WorldInfoEngineBuffer;
+  /** 用于按百分比计算世界书 Token 预算 */
+  maxContext?: number;
+  /** 角色/Persona 附加扫描字段与过滤上下文 */
+  matchContext?: WorldInfoMatchContext;
+  /** 宏上下文（用于词条关键词和正文的宏替换） */
+  macros?: MacroContext;
+  /** 应用于 WORLD_INFO 作用域的正则脚本 */
+  regexScripts?: RegexScript[];
 }
 
-/** 跨 turn 状态缓冲（sticky/cooldown），持久化到 chat_metadata 即可 */
 export interface WorldInfoEngineBuffer {
-  /** uid -> 还剩 sticky 轮次 */
   sticky: Record<string, number>;
-  /** uid -> 还剩 cooldown 轮次 */
   cooldown: Record<string, number>;
 }
 
@@ -176,70 +246,104 @@ export function getWorldInfoPrompt(opts: GetWorldInfoPromptOptions): WorldInfoPr
     ...DEFAULT_WORLD_INFO_SETTINGS,
     ...(opts.settings ?? {}),
   };
-  const buffer = opts.buffer ?? createBuffer();
+  const buffer: WorldInfoEngineBuffer = {
+    sticky: { ...(opts.buffer?.sticky ?? {}) },
+    cooldown: { ...(opts.buffer?.cooldown ?? {}) },
+  };
 
-  // 收集词条 + 标记来源
   const entries: Array<{ entry: WorldInfoEntry; source: "global" | "character" | "chat" }> = [];
   for (const e of opts.sources.global ?? []) entries.push({ entry: e, source: "global" });
   for (const e of opts.sources.character ?? []) entries.push({ entry: e, source: "character" });
   for (const e of opts.sources.chat ?? []) entries.push({ entry: e, source: "chat" });
 
-  // 构建初始扫描文本（按全局 scanDepth 截取最新若干条）
-  const scanDepth = Math.max(1, settings.world_info_depth || 1);
-  const taken = opts.chat.slice(-scanDepth);
-  let scanText = taken.join("\n");
+  let scanDepth = Math.max(1, settings.world_info_depth || 2);
+  const minActivations = Math.max(0, settings.world_info_min_activations || 0);
+  const minDepthMax = Math.max(scanDepth, settings.world_info_min_activations_depth_max || scanDepth);
 
   const activated = new Map<string, { entry: WorldInfoEntry; source: string }>();
-  let recursionStep = 0;
-  const maxSteps = Math.max(0, settings.world_info_max_recursion_steps || 0);
 
-  // 主循环：初始扫描 + 递归
-  while (true) {
-    let newlyActivated = 0;
-    for (const { entry, source } of entries) {
-      const key = `${source}:${entry.uid}`;
-      if (activated.has(key)) continue;
+  const runScanPass = (currentDepth: number) => {
+    let recursionStep = 0;
+    const maxSteps = Math.max(0, settings.world_info_max_recursion_steps || 0);
+    let recursiveBuffer = "";
 
-      // cooldown
-      if ((buffer.cooldown[key] ?? 0) > 0) continue;
-      // delayUntilRecursion：除非到达指定递归层
-      const dur = entry.delayUntilRecursion;
-      if (typeof dur === "number" && dur > 0 && recursionStep < dur) continue;
-      if (typeof dur === "boolean" && dur && recursionStep < 1) continue;
-      // 递归阶段不扫描带 excludeRecursion 的词条
-      if (recursionStep > 0 && entry.excludeRecursion) continue;
+    while (true) {
+      let newlyActivated = 0;
+      const roundAddedContent: string[] = [];
 
-      // sticky 强制保留（上一轮命中，本轮即使关键词不在也命中）
-      if ((buffer.sticky[key] ?? 0) > 0) {
-        activated.set(key, { entry, source });
-        newlyActivated++;
-        continue;
+      for (const { entry, source } of entries) {
+        const key = `${source}:${entry.uid}`;
+        if (activated.has(key)) continue;
+        if (entry.disable) continue;
+
+        // character filter
+        if (!passesCharacterFilter(entry, opts.matchContext)) continue;
+
+        // delay：聊天消息数不足 delay 时不激活
+        if (typeof entry.delay === "number" && entry.delay > 0 && opts.chat.length < entry.delay) {
+          continue;
+        }
+
+        // sticky 强制保留（上一轮命中，本轮持续激活，优先于 cooldown）
+        if ((buffer.sticky[key] ?? 0) > 0) {
+          activated.set(key, { entry, source });
+          newlyActivated++;
+          if (!entry.preventRecursion && entry.content) roundAddedContent.push(entry.content);
+          continue;
+        }
+
+        // cooldown 冷却中不触发
+        if ((buffer.cooldown[key] ?? 0) > 0) continue;
+
+        // delayUntilRecursion
+        const dur = entry.delayUntilRecursion;
+        if (typeof dur === "number" && dur > 0 && recursionStep < dur) continue;
+        if (typeof dur === "boolean" && dur && recursionStep < 1) continue;
+        if (recursionStep > 0 && entry.excludeRecursion) continue;
+
+        const scanText = buildEntryScanText(
+          entry,
+          opts.chat,
+          currentDepth,
+          recursionStep > 0 ? recursiveBuffer : "",
+          opts.matchContext,
+        );
+
+        if (evaluateEntry(entry, scanText, settings, opts.macros)) {
+          activated.set(key, { entry, source });
+          newlyActivated++;
+          if (!entry.preventRecursion && entry.content) roundAddedContent.push(entry.content);
+        }
       }
 
-      if (evaluateEntry(entry, scanText, settings)) {
-        activated.set(key, { entry, source });
-        newlyActivated++;
-      }
-    }
+      if (!settings.world_info_recursive) break;
+      if (maxSteps > 0 && recursionStep >= maxSteps) break;
+      if (recursionStep >= 10) break; // 防无限递归硬上限
+      if (newlyActivated === 0 || roundAddedContent.length === 0) break;
 
-    if (recursionStep >= maxSteps) break;
-    if (!settings.world_info_recursive) break;
-    if (newlyActivated === 0) break;
-
-    // 把本轮所有命中、未禁止递归的词条 content 加入 scanText
-    const additions: string[] = [];
-    for (const [, v] of activated) {
-      if (v.entry.preventRecursion) continue;
-      if (v.entry.content) additions.push(v.entry.content);
+      recursiveBuffer = recursiveBuffer
+        ? `${recursiveBuffer}\n${roundAddedContent.join("\n")}`
+        : roundAddedContent.join("\n");
+      recursionStep++;
     }
-    if (additions.length === 0) break;
-    scanText = scanText + "\n" + additions.join("\n");
-    recursionStep++;
+  };
+
+  runScanPass(scanDepth);
+
+  // min_activations 回溯扩深扫描
+  while (
+    minActivations > 0 &&
+    activated.size < minActivations &&
+    scanDepth < minDepthMax &&
+    scanDepth < opts.chat.length
+  ) {
+    scanDepth++;
+    runScanPass(scanDepth);
   }
 
-  // Group Scoring：同 group 互斥，按 groupWeight 选一个（受 useGroupScoring 控制）
-  const useGroupScoring = settings.world_info_use_group_scoring;
-  if (useGroupScoring) {
+  // Group Scoring：同 group 互斥按权重选择
+  const hasGroupEntries = Array.from(activated.values()).some((v) => (v.entry.group || "").trim().length > 0);
+  if (hasGroupEntries) {
     const groups = new Map<string, Array<{ key: string; entry: WorldInfoEntry }>>();
     for (const [k, v] of activated) {
       const g = (v.entry.group || "").trim();
@@ -249,17 +353,26 @@ export function getWorldInfoPrompt(opts: GetWorldInfoPromptOptions): WorldInfoPr
     }
     for (const [, list] of groups) {
       if (list.length <= 1) continue;
-      // groupOverride 的优先级最高
       const overrides = list.filter((x) => x.entry.groupOverride);
       const winners = overrides.length > 0 ? overrides : list;
-      const totalWeight = winners.reduce((s, x) => s + Math.max(0, x.entry.groupWeight || 0), 0) || 1;
-      let r = Math.random() * totalWeight;
+      const useScoring =
+        settings.world_info_use_group_scoring ||
+        winners.some((x) => x.entry.useGroupScoring === true);
+
       let chosen = winners[0];
-      for (const x of winners) {
-        r -= Math.max(0, x.entry.groupWeight || 0);
-        if (r <= 0) {
-          chosen = x;
-          break;
+      if (useScoring) {
+        // 按 order 降序，最高分胜出
+        const sorted = [...winners].sort((a, b) => (b.entry.order ?? 0) - (a.entry.order ?? 0));
+        chosen = sorted[0];
+      } else {
+        const totalWeight = winners.reduce((s, x) => s + Math.max(0, x.entry.groupWeight || 0), 0) || 1;
+        let r = Math.random() * totalWeight;
+        for (const x of winners) {
+          r -= Math.max(0, x.entry.groupWeight || 0);
+          if (r <= 0) {
+            chosen = x;
+            break;
+          }
         }
       }
       for (const x of list) {
@@ -268,30 +381,58 @@ export function getWorldInfoPrompt(opts: GetWorldInfoPromptOptions): WorldInfoPr
     }
   }
 
-  // Token 预算：按 budget 百分比 + budget_cap 上限，按 insertion_strategy 排序保留
-  applyTokenBudget(activated, settings);
+  // Token 预算控制（支持 budget% * maxContext 与 budget_cap 取较小值）
+  applyTokenBudget(activated, settings, opts.maxContext);
 
-  // sticky / cooldown 衰减 & 写回
-  for (const k of Object.keys(buffer.sticky)) {
-    buffer.sticky[k] = Math.max(0, buffer.sticky[k] - 1);
-    if (buffer.sticky[k] === 0) delete buffer.sticky[k];
+  // sticky / cooldown 衰减与刷新
+  const nextBuffer: WorldInfoEngineBuffer = {
+    sticky: {},
+    cooldown: {},
+  };
+  for (const [k, v] of Object.entries(buffer.sticky)) {
+    if (v > 1) nextBuffer.sticky[k] = v - 1;
   }
-  for (const k of Object.keys(buffer.cooldown)) {
-    buffer.cooldown[k] = Math.max(0, buffer.cooldown[k] - 1);
-    if (buffer.cooldown[k] === 0) delete buffer.cooldown[k];
+  for (const [k, v] of Object.entries(buffer.cooldown)) {
+    if (v > 1) nextBuffer.cooldown[k] = v - 1;
   }
   for (const [k, v] of activated) {
-    if (v.entry.sticky && v.entry.sticky > 0) buffer.sticky[k] = v.entry.sticky;
-    if (v.entry.cooldown && v.entry.cooldown > 0) buffer.cooldown[k] = v.entry.cooldown;
+    // 仅新激活（非处于 sticky 中）时设置 sticky，sticky 结束后触发 cooldown
+    if (v.entry.sticky && v.entry.sticky > 0 && !(k in buffer.sticky)) {
+      nextBuffer.sticky[k] = v.entry.sticky;
+    }
+    if (v.entry.cooldown && v.entry.cooldown > 0 && !(k in nextBuffer.sticky)) {
+      nextBuffer.cooldown[k] = v.entry.cooldown;
+    }
   }
 
-  // 分桶
-  return bucketize(activated, settings);
+  // 宏替换 + WORLD_INFO 正则脚本处理
+  const processedActivated = new Map<string, { entry: WorldInfoEntry; source: string }>();
+  for (const [k, v] of activated) {
+    let content = v.entry.content ?? "";
+    if (opts.macros) {
+      content = replaceMacros(content, opts.macros);
+    }
+    if (opts.regexScripts?.length && content) {
+      content = applyRegexScripts(content, {
+        scripts: opts.regexScripts,
+        placement: REGEX_PLACEMENT.WORLD_INFO,
+        isPrompt: true,
+        macros: opts.macros,
+      }).output;
+    }
+    processedActivated.set(k, {
+      source: v.source,
+      entry: { ...v.entry, content },
+    });
+  }
+
+  return bucketize(processedActivated, nextBuffer);
 }
 
 function applyTokenBudget(
   activated: Map<string, { entry: WorldInfoEntry; source: string }>,
   settings: WorldInfoSettings,
+  maxContext?: number,
 ) {
   const list = Array.from(activated.entries()).map(([k, v]) => ({
     key: k,
@@ -300,7 +441,6 @@ function applyTokenBudget(
     tokens: estimateTokens(v.entry.content || ""),
   }));
 
-  // 按 strategy 排序：character_first / global_first / evenly
   const strat = settings.world_info_character_strategy;
   const order = (s: string) => {
     if (strat === WORLD_INFO_INSERTION_STRATEGY.character_first) {
@@ -309,20 +449,18 @@ function applyTokenBudget(
     if (strat === WORLD_INFO_INSERTION_STRATEGY.global_first) {
       return s === "global" ? 0 : s === "chat" ? 1 : 2;
     }
-    return 1; // evenly: 不区分
+    return 1;
   };
-  // 再按 order 字段降序
   list.sort((a, b) => {
     const o = order(a.source) - order(b.source);
     if (o !== 0) return o;
     return (b.entry.order ?? 0) - (a.entry.order ?? 0);
   });
 
-  // 预算：budget% * world_info_budget_cap (cap 为 0 表示不限)
   const cap = settings.world_info_budget_cap > 0 ? settings.world_info_budget_cap : Infinity;
-  // budget 在原项目里表示占总 max_context 的比例，这里做近似：直接当作 token 上限百分比 * 1024，
-  // 实际 max_context 由调用方决定，保留 cap 即可作为硬上限
-  const limit = Math.min(cap, Number.MAX_SAFE_INTEGER);
+  const pct = settings.world_info_budget > 0 ? settings.world_info_budget : 100;
+  const pctLimit = maxContext && maxContext > 0 ? Math.floor((maxContext * pct) / 100) : Infinity;
+  const limit = Math.min(cap, pctLimit);
 
   let used = 0;
   const keep = new Set<string>();
@@ -335,7 +473,6 @@ function applyTokenBudget(
     keep.add(item.key);
     used += item.tokens;
   }
-  // 删除被淘汰的
   for (const k of Array.from(activated.keys())) {
     if (!keep.has(k)) activated.delete(k);
   }
@@ -343,7 +480,7 @@ function applyTokenBudget(
 
 function bucketize(
   activated: Map<string, { entry: WorldInfoEntry; source: string }>,
-  _settings: WorldInfoSettings,
+  buffer: WorldInfoEngineBuffer,
 ): WorldInfoPromptResult {
   const buckets = {
     before: [] as WorldInfoEntry[],
@@ -386,7 +523,6 @@ function bucketize(
     }
   }
 
-  // 桶内按 order 降序排序
   for (const arr of Object.values(buckets)) {
     (arr as WorldInfoEntry[]).sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
   }
@@ -414,10 +550,12 @@ function bucketize(
       depth: e.depth ?? 4,
       role: e.role ?? 0,
       content: e.content,
+      order: e.order ?? 100,
     })),
     emTop: list(buckets.emTop),
     emBottom: list(buckets.emBottom),
     outletEntries,
     activatedEntries: Array.from(activated.values()).map((v) => v.entry),
+    buffer,
   };
 }

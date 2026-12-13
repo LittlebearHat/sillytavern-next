@@ -15,19 +15,17 @@ export interface MessageReasoningProps {
   className?: string;
 }
 
-/** 把毫秒格式化成 "Thought for 1.2s" / "12.3s" */
 function formatDuration(ms?: number): string {
-  if (!ms || ms <= 0) return "Thought for some time";
+  if (!ms || ms <= 0) return "已记录思考过程";
   const sec = ms / 1000;
-  if (sec < 60) return `Thought for ${sec.toFixed(1)}s`;
+  if (sec < 60) return `思考过程 · ${sec.toFixed(1)}s`;
   const min = Math.floor(sec / 60);
   const rem = (sec - min * 60).toFixed(0);
-  return `Thought for ${min}m ${rem}s`;
+  return `思考过程 · ${min}m ${rem}s`;
 }
 
 /**
- * 推理（Reasoning）折叠块，对齐原项目 .mes_reasoning_details。
- * 流式中默认展开，结束后默认折叠。
+ * 推理（Reasoning）折叠块：流式中展开，正文开始后默认收起，避免抢占小说阅读视线。
  */
 export function MessageReasoning({
   reasoning,
@@ -44,19 +42,21 @@ export function MessageReasoning({
       open={open}
       onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
       className={cn(
-        "group rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5 text-xs my-1.5",
+        "group rounded-xl border border-border/55 bg-muted/25 px-3 py-2 text-xs mb-3",
         className,
       )}
     >
       <summary className="flex items-center gap-1.5 cursor-pointer select-none list-none text-muted-foreground hover:text-foreground transition-colors">
-        <Brain size={12} className={cn(streaming && "animate-pulse")} />
-        <span className="flex-1">{streaming ? "Thinking..." : formatDuration(durationMs)}</span>
+        <Brain size={13} className={cn("text-primary/80", streaming && "animate-pulse")} />
+        <span className="flex-1 font-medium">
+          {streaming ? "正在深度思考…" : formatDuration(durationMs)}
+        </span>
         <ChevronDown
-          size={12}
+          size={13}
           className={cn("transition-transform", open && "rotate-180")}
         />
       </summary>
-      <div className="mt-1.5 pt-1.5 border-t border-border/40 text-muted-foreground">
+      <div className="mt-2 pt-2 border-t border-border/40 text-muted-foreground max-h-72 overflow-y-auto pr-1">
         <MarkdownRenderer content={reasoning} compact />
       </div>
     </details>

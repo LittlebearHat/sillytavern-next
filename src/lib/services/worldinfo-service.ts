@@ -386,29 +386,46 @@ function parseImportJson(json: unknown): { name?: string; entries: Record<string
   return { name, entries: out };
 }
 
-/** V2 character_book 词条 → 本项目词条 */
+/** V2 character_book 词条 → 本项目词条（完整保留所有 ST extensions 字段） */
 function convertCharacterBookEntry(raw: unknown, fallbackUid: number): WorldInfoEntry {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const ext = (r.extensions ?? {}) as Record<string, unknown>;
+  const charFilter = (ext.characterFilter ?? r.characterFilter) as
+    | { isExclude?: boolean; names?: string[]; tags?: string[] }
+    | undefined;
   const candidate = {
     uid: typeof r.id === "number" ? r.id : fallbackUid,
     key: Array.isArray(r.keys) ? (r.keys as string[]) : [],
     keysecondary: Array.isArray(r.secondary_keys) ? (r.secondary_keys as string[]) : [],
-    comment: typeof r.name === "string" ? (r.name as string) : (r.comment as string) ?? "",
+    comment: typeof r.name === "string" && r.name ? (r.name as string) : (r.comment as string) ?? "",
     content: typeof r.content === "string" ? (r.content as string) : "",
     constant: Boolean(r.constant),
+    vectorized: Boolean(ext.vectorized),
     selective: r.selective !== undefined ? Boolean(r.selective) : true,
     order: typeof r.insertion_order === "number" ? (r.insertion_order as number) : 100,
-    position: typeof ext.position === "number" ? (ext.position as number) : 0,
+    position:
+      typeof ext.position === "number"
+        ? (ext.position as number)
+        : r.position === "after_char"
+          ? 1
+          : 0,
     disable: r.enabled === false,
+    ignoreBudget: Boolean(ext.ignore_budget ?? ext.ignoreBudget),
     probability: typeof ext.probability === "number" ? (ext.probability as number) : 100,
     useProbability: Boolean(ext.useProbability ?? true),
     depth: typeof ext.depth === "number" ? (ext.depth as number) : 4,
+    outletName: String(ext.outlet_name ?? ext.outletName ?? ""),
     selectiveLogic: typeof ext.selectiveLogic === "number" ? (ext.selectiveLogic as number) : 0,
     addMemo: Boolean(ext.addMemo),
     excludeRecursion: Boolean(ext.exclude_recursion ?? ext.excludeRecursion),
     preventRecursion: Boolean(ext.prevent_recursion ?? ext.preventRecursion),
-    delayUntilRecursion: (ext.delay_until_recursion ?? ext.delayUntilRecursion ?? 0) as number,
+    matchPersonaDescription: Boolean(ext.match_persona_description ?? ext.matchPersonaDescription),
+    matchCharacterDescription: Boolean(ext.match_character_description ?? ext.matchCharacterDescription),
+    matchCharacterPersonality: Boolean(ext.match_character_personality ?? ext.matchCharacterPersonality),
+    matchCharacterDepthPrompt: Boolean(ext.match_character_depth_prompt ?? ext.matchCharacterDepthPrompt),
+    matchScenario: Boolean(ext.match_scenario ?? ext.matchScenario),
+    matchCreatorNotes: Boolean(ext.match_creator_notes ?? ext.matchCreatorNotes),
+    delayUntilRecursion: (ext.delay_until_recursion ?? ext.delayUntilRecursion ?? 0) as number | boolean,
     group: (ext.group ?? "") as string,
     groupOverride: Boolean(ext.group_override ?? ext.groupOverride),
     groupWeight: typeof ext.group_weight === "number" ? (ext.group_weight as number) : 100,
@@ -421,6 +438,11 @@ function convertCharacterBookEntry(raw: unknown, fallbackUid: number): WorldInfo
     sticky: (ext.sticky ?? null) as number | null,
     cooldown: (ext.cooldown ?? null) as number | null,
     delay: (ext.delay ?? null) as number | null,
+    characterFilterNames: Array.isArray(charFilter?.names) ? charFilter.names : undefined,
+    characterFilterTags: Array.isArray(charFilter?.tags) ? charFilter.tags : undefined,
+    characterFilterExclude: typeof charFilter?.isExclude === "boolean" ? charFilter.isExclude : undefined,
+    triggers: Array.isArray(ext.triggers) ? (ext.triggers as string[]) : undefined,
+    displayIndex: typeof ext.display_index === "number" ? (ext.display_index as number) : undefined,
     extensions: ext,
   };
   return worldInfoEntrySchema.parse(candidate);

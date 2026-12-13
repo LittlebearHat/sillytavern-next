@@ -2,33 +2,49 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
-import { Send, RotateCcw, Square, BookOpen, ArrowDown, ArrowRight, Wand2, Paperclip, X, Search as SearchIcon, CheckSquare } from "lucide-react";
+import { Send, RotateCcw, Square, BookOpen, ArrowDown, ArrowRight, Wand2, Paperclip, X, Search as SearchIcon, CheckSquare, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/stores/chat-store";
+import { useChatPresetStore } from "@/stores/chat-preset-store";
+import { useExtensionStore } from "@/stores/extension-store";
+import { useReadingStore } from "@/stores/reading-store";
 import { MessageBubble } from "@/components/chat/message-bubble";
 import { useGroupGeneration } from "@/hooks/useGroupGeneration";
-import { useGroupAutoMode } from "@/hooks/useGroupAutoMode";
 import { ChatSearchBar } from "@/components/chat/ChatSearchBar";
 import { ChatStats } from "@/components/chat/ChatStats";
 import { ChatMultiSelectBar, exportMessagesAsMarkdown, selectedMessagesToText } from "@/components/chat/ChatMultiSelect";
-import { SlashCommandHints, getFilteredCommands, type SlashCommand } from "@/components/chat/SlashCommandHints";
+import { SlashCommandHints, type SlashCommand } from "@/components/chat/SlashCommandHints";
+import { QuickReplyBar } from "@/components/chat/QuickReplyBar";
 import { MentionPicker, extractMentionQuery } from "@/components/chat/MentionPicker";
 import { DragOverlay } from "@/components/chat/MessageAttachments";
 import type { ChatMessage } from "@/types";
+import type { QuickReplyEntry } from "@/types/quick-replies";
 import { useConnectionStore } from "@/lib/stores/connection-store";
+import { resolveEffectiveBaseUrl } from "@/lib/ai/connection-utils";
 import { useWorldInfoStore } from "@/stores/worldinfo-store";
 import { useTextGenPresetStore } from "@/stores/textgen-preset-store";
 import { useFormattingStore } from "@/stores/formatting-store";
 import { usePersonaStore } from "@/stores/persona-store";
-import { consumePlainTextStream, consumeTextgenStream } from "@/lib/textgen/parse-stream";
+import {
+  consumeChatNdjsonStream,
+  consumePlainTextStream,
+  consumeTextgenStream,
+} from "@/lib/textgen/parse-stream";
 import {
   buildInstructPrompt,
   buildSimplePrompt,
   collectStopStrings,
-  replaceMacros,
   type MacroContext,
 } from "@/lib/formatting/build-prompt";
+import { executeSlashScript, type SlashCommandContext } from "@/lib/slash-commands/engine";
+import { eventSource, event_types } from "@/lib/extensions/event-bus";
+import {
+  bindTavernHelperSlashContext,
+  collectInjectedPrompts,
+  syncCharacterTavernHelperScripts,
+} from "@/lib/extensions/tavern-helper-runtime";
+import { toast, useUiStore } from "@/stores/ui-store";
 import { DEFAULT_FORMATTING_GLOBAL } from "@/types/advanced-formatting";
 
 export function ChatArea() {
@@ -54,6 +70,8 @@ export function ChatArea() {
   } = useChatStore();
 
   const { config, connectionStatus } = useConnectionStore();
+  const activePresetId = useChatPresetStore((s) => s.activeId);
+  const tavernHelperEnabled = useExtensionStore((s) => s.isEnabled("tavern-helper"));
   const wiSettings = useWorldInfoStore(s => s.settings);
   const loadWiSettings = useWorldInfoStore(s => s.loadSettings);
   const wiBooks = useWorldInfoStore(s => s.books);
@@ -83,6 +101,10 @@ export function ChatArea() {
   useEffect(() => { void loadWiBooks(); }, [loadWiBooks]);
   useEffect(() => { void loadAllFormatting(); }, [loadAllFormatting]);
   useEffect(() => { void loadActivePersona(); }, [loadActivePersona]);
+  // 自动挂载/卸载当前角色卡内嵌的 extensions.tavern_helper.scripts（如调度器脚本）
+  useEffect(() => {
+    syncCharacterTavernHelperScripts(currentCharacter, tavernHelperEnabled);
+  }, [currentCharacter, tavernHelperEnabled]);
 
   // 在进入 text_completion 分类时预加载 textgen 预设 + 同步 apiType
   useEffect(() => {
@@ -174,11 +196,17 @@ export function ChatArea() {
     }
   }, [searchMatchIds]);
 
-  // 从 connection-store 获取当前活跃的 provider/model/baseUrl
+  // 从 connection-store 获取当前活跃的 provider/model/baseUrl（自动兼容反向代理预设）
   const activeProvider = config.activeProviders[config.activeCategory] ?? "openai";
   const activeModel = config.selectedModels[activeProvider] ?? "";
-  const activeBaseUrl = config.baseUrls[activeProvider] ?? "";
+  const activeBaseUrl = resolveEffectiveBaseUrl(activeProvider, config) ?? "";
   const isConnected = connectionStatus[activeProvider] === "connected";
+  const thinkingMode = useReadingStore((s) => s.thinkingMode);
+  const maxOutputTokens = useReadingStore((s) => s.maxOutputTokens);
+  const antiRepetition = useReadingStore((s) => s.antiRepetition);
+  const ambientBackdrop = useReadingStore((s) => s.ambientBackdrop);
+  const focusMode = useReadingStore((s) => s.focusMode);
+  const openPortraitLightbox = useReadingStore((s) => s.openPortraitLightbox);
 
   /** text_completion 分类下把 chat 消息列表拼接为单一 prompt（instruct mode 优先） */
   const buildTextgenPrompt = useCallback(
@@ -290,11 +318,14 @@ export function ChatArea() {
           model: activeModel || undefined,
           prompt,
           settings: mergedSettings,
+          worldInfo: buildWorldInfoPayload()
+            ? { ...buildWorldInfoPayload(), chatTexts: history.map((m) => `${m.role}: ${m.content}`) }
+            : undefined,
         }),
         signal,
       });
     },
-    [activeProvider, activeBaseUrl, activeModel, textgenSettings, buildTextgenPrompt, config.formatting, contextTpl, instructTpl, currentCharacter],
+    [activeProvider, activeBaseUrl, activeModel, textgenSettings, buildTextgenPrompt, config.formatting, contextTpl, instructTpl, currentCharacter, activePersona, buildWorldInfoPayload],
   );
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
@@ -321,206 +352,13 @@ export function ChatArea() {
   const handleStop = () => {
     abortControllerRef.current?.abort();
     setIsGenerating(false);
-  };
-
-  /**
-   * 斜杠命令分发。返回 true 表示已处理（外层 handleSubmit 不再走生成）。
-   */
-  const handleSlashCommand = async (raw: string): Promise<boolean> => {
-    if (!raw.startsWith("/")) return false;
-    const space = raw.indexOf(" ");
-    const cmd = (space === -1 ? raw : raw.slice(0, space)).slice(1).toLowerCase();
-    const arg = space === -1 ? "" : raw.slice(space + 1).trim();
-
-    switch (cmd) {
-      case "":
-      case "?":
-      case "help": {
-        alert(
-          [
-            "可用斜杠命令：",
-            "/help, /?  - 查看帮助",
-            "/clear, /flush  - 清空当前会话所有消息",
-            "/sys <text>  - 添加一条 system 隐藏消息",
-            "/name <text>  - 修改最后一条消息的名字",
-            "/branch  - 从最后一条消息创建分支",
-            "/tts  - 朗读最后一条 assistant 消息",
-            "/roll NdM  - 掷骰（如 /roll 2d6）",
-            "/hide [N]  - 隐藏最后 N 条消息（默认1）",
-            "/unhide [N]  - 取消隐藏最后 N 条隐藏消息",
-            "/continue  - 续写最后一条 AI 回复",
-            "/impersonate  - 让 AI 帮你写下一条",
-            "/go N  - 跳转到第 N 条消息",
-            "/setvar key=value  - 设置聊天变量",
-            "/getvar key  - 获取变量值",
-            "/note <text>  - 设置作者注释",
-            "/model  - 显示当前模型信息",
-            "/token [text]  - 估算文本 token 数",
-            "/export  - 导出当前对话为 Markdown",
-          ].join("\n"),
-        );
-        return true;
-      }
-      case "clear":
-      case "flush": {
-        if (!currentChat?.id) return true;
-        if (!confirm("确定要清空该会话的所有消息吗？")) return true;
-        const ids = messages.map((m) => m.id);
-        for (const id of ids) {
-          await deleteMessage(currentChat.id, id);
-        }
-        return true;
-      }
-      case "sys":
-      case "system": {
-        if (!arg) { alert("用法：/sys <text>"); return true; }
-        if (!currentChat?.id) return true;
-        const m = await persistMessage(currentChat.id, {
-          name: "System", isUser: false, content: arg, role: "system", isSystem: true,
-        });
-        if (m) addMessage(m);
-        return true;
-      }
-      case "name": {
-        if (!arg) { alert("用法：/name <new name>"); return true; }
-        const last = messages[messages.length - 1];
-        if (!last || !currentChat?.id) return true;
-        useChatStore.getState().patchMessage(last.id, { name: arg });
-        return true;
-      }
-      case "branch": {
-        const last = messages[messages.length - 1];
-        if (!last || !currentChat?.id) return true;
-        const newId = await createBranch(currentChat.id, last.id);
-        if (newId) {
-          if (confirm("分支已创建，跳转过去吗？")) await useChatStore.getState().loadChat(newId);
-        } else { alert("创建分支失败"); }
-        return true;
-      }
-      case "tts":
-      case "narrate": {
-        const last = [...messages].reverse().find((m) => m.role === "assistant");
-        if (!last) return true;
-        speakText(last.content);
-        return true;
-      }
-      // === 新增命令 ===
-      case "roll": {
-        const match = arg.match(/^(\d+)d(\d+)$/i);
-        if (!match) { alert("用法：/roll NdM，如 /roll 2d6"); return true; }
-        const count = parseInt(match[1], 10);
-        const sides = parseInt(match[2], 10);
-        const rolls: number[] = [];
-        const _rollBuf = new Uint32Array(count);
-        crypto.getRandomValues(_rollBuf);
-        for (let i = 0; i < count; i++) rolls.push((_rollBuf[i] % sides) + 1);
-        const total = rolls.reduce((a, b) => a + b, 0);
-        if (!currentChat?.id) { alert(`🎲 ${count}d${sides}: [${rolls.join(", ")}] = ${total}`); return true; }
-        const rollMsg = await persistMessage(currentChat.id, {
-          name: "System", isUser: false, role: "system", isSystem: true,
-          content: `🎲 掷骰 ${count}d${sides}: [${rolls.join(", ")}] = **${total}**`,
-        });
-        if (rollMsg) addMessage(rollMsg);
-        return true;
-      }
-      case "hide": {
-        if (!currentChat?.id) return true;
-        const n = parseInt(arg, 10) || 1;
-        const visible = messages.filter(m => !m.isSystem);
-        const toHide = visible.slice(-n);
-        for (const m of toHide) await setMessageHidden(currentChat.id, m.id, true);
-        return true;
-      }
-      case "unhide": {
-        if (!currentChat?.id) return true;
-        const n = parseInt(arg, 10) || 1;
-        const hidden = messages.filter(m => m.isSystem);
-        const toShow = hidden.slice(-n);
-        for (const m of toShow) await setMessageHidden(currentChat.id, m.id, false);
-        return true;
-      }
-      case "continue": {
-        void handleContinue();
-        return true;
-      }
-      case "impersonate": {
-        void handleImpersonate();
-        return true;
-      }
-      case "go": {
-        const idx = parseInt(arg, 10);
-        if (isNaN(idx) || idx < 1 || idx > messages.length) {
-          alert(`用法：/go N（N = 1~${messages.length}）`);
-          return true;
-        }
-        const targetMsg = messages[idx - 1];
-        document.getElementById(`msg-${targetMsg.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-        return true;
-      }
-      case "setvar": {
-        const eqIdx = arg.indexOf("=");
-        if (eqIdx < 1) { alert("用法：/setvar key=value"); return true; }
-        const key = arg.slice(0, eqIdx).trim();
-        const val = arg.slice(eqIdx + 1).trim();
-        if (!currentChat?.id) return true;
-        const meta = { ...(currentChat.metadata ?? {}), variables: { ...((currentChat.metadata as Record<string,unknown>)?.variables as Record<string,string> ?? {}), [key]: val } };
-        useChatStore.setState((state) => state.currentChat ? { currentChat: { ...state.currentChat, metadata: meta } } : state);
-        fetch(`/api/chats/${currentChat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metadata: meta }) }).catch(() => { /* metadata patch 失败不影响功能 */ });
-        alert(`变量已设置：${key} = ${val}`);
-        return true;
-      }
-      case "getvar": {
-        if (!arg) { alert("用法：/getvar key"); return true; }
-        const vars = (currentChat?.metadata as Record<string,unknown>)?.variables as Record<string,string> | undefined;
-        const val = vars?.[arg];
-        alert(val !== undefined ? `${arg} = ${val}` : `变量 "${arg}" 未设置`);
-        return true;
-      }
-      case "note": {
-        if (!currentChat?.id) return true;
-        const meta = { ...(currentChat.metadata ?? {}), note_prompt: arg };
-        useChatStore.setState((state) => state.currentChat ? { currentChat: { ...state.currentChat, metadata: meta } } : state);
-        fetch(`/api/chats/${currentChat.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ metadata: meta }) }).catch(() => { /* metadata patch 失败不影响功能 */ });
-        alert(arg ? `作者注释已设置：${arg}` : "作者注释已清空");
-        return true;
-      }
-      case "model": {
-        alert(`当前模型：${activeModel || "未选择"}\n提供商：${activeProvider}\n类别：${config.activeCategory}`);
-        return true;
-      }
-      case "token": {
-        const text = arg || messages.map(m => m.content).join("\n");
-        let cjk = 0, other = 0;
-        for (const ch of text) {
-          if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(ch)) cjk++; else other++;
-        }
-        const est = Math.ceil(cjk / 1.5 + other / 4);
-        alert(`文本长度：${text.length} 字符\n估算 Token：~${est.toLocaleString()}`);
-        return true;
-      }
-      case "export": {
-        const md = messages.map(m => {
-          const time = m.createdAt ? new Date(m.createdAt).toLocaleString("zh-CN") : "";
-          return `### ${m.name ?? (m.isUser ? "User" : "Assistant")}${time ? ` (${time})` : ""}\n\n${m.content}`;
-        }).join("\n\n---\n\n");
-        const blob = new Blob([md], { type: "text/markdown" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a"); a.href = url;
-        a.download = `chat-${currentChat?.id?.slice(0, 8) ?? "export"}-${new Date().toISOString().slice(0, 10)}.md`;
-        a.click(); URL.revokeObjectURL(url);
-        return true;
-      }
-      default: {
-        alert(`未知命令: /${cmd}。输入 /help 查看帮助。`);
-        return true;
-      }
-    }
+    void eventSource.emit(event_types.GENERATION_STOPPED);
   };
 
   /** 调用浏览器 SpeechSynthesis 朗读文本 */
-  const speakText = (text: string) => {
+  const speakText = useCallback((text: string) => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      alert("当前浏览器不支持语音合成");
+      toast.warning("当前浏览器不支持语音合成");
       return;
     }
     const trimmed = (text || "").trim();
@@ -528,31 +366,312 @@ export function ChatArea() {
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(trimmed);
     window.speechSynthesis.speak(u);
-  };
+  }, []);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim() || isGenerating) return;
+  /** 构造发送给 /api/chat 的完整结构化请求体（支持预设、角色全字段、多模态附件、NDJSON 思考链流） */
+  const buildChatRequestBody = useCallback(
+    (
+      chatMessages: Array<{
+        id?: string;
+        role: "user" | "assistant" | "system";
+        name?: string;
+        content: string;
+        isUser?: boolean;
+        isSystem?: boolean;
+        attachments?: Array<{ name?: string; mimeType?: string; url?: string; text?: string }>;
+      }>,
+      extra?: {
+        generationType?: "normal" | "continue" | "impersonate" | "quiet";
+        quietPrompt?: string;
+        streamFormat?: "text" | "ndjson";
+        extraInjections?: Array<{
+          content: string;
+          role: "system" | "user" | "assistant";
+          depth: number;
+          order?: number;
+          source?: string;
+        }>;
+      },
+    ) => ({
+      chatId: currentChat?.id,
+      characterId: currentCharacter?.id,
+      personaId: activePersona?.id,
+      presetId: activePresetId ?? undefined,
+      messages: chatMessages,
+      provider: activeProvider,
+      model: activeModel,
+      customBaseURL: activeBaseUrl || undefined,
+      thinkingMode,
+      maxTokens: maxOutputTokens,
+      antiRepetition,
+      worldInfo: buildWorldInfoPayload(),
+      generationType: extra?.generationType ?? "normal",
+      quietPrompt: extra?.quietPrompt,
+      extraInjections: extra?.extraInjections,
+      streamFormat: extra?.streamFormat ?? "ndjson",
+    }),
+    [
+      currentChat?.id,
+      currentCharacter?.id,
+      activePersona?.id,
+      activePresetId,
+      activeProvider,
+      activeModel,
+      activeBaseUrl,
+      thinkingMode,
+      maxOutputTokens,
+      antiRepetition,
+      buildWorldInfoPayload,
+    ],
+  );
 
-    // 斜杠命令优先处理（不需要连接任何 model）
-    if (input.trim().startsWith("/")) {
-      const handled = await handleSlashCommand(input.trim());
-      if (handled) {
-        setInput("");
-        return;
+  /** 同步服务端宏执行产生的变量变更到本地 store */
+  const syncReturnedVariables = useCallback((vars?: Record<string, unknown>) => {
+    if (!vars) return;
+    useChatStore.setState((state) =>
+      state.currentChat
+        ? {
+            currentChat: {
+              ...state.currentChat,
+              metadata: { ...(state.currentChat.metadata ?? {}), variables: vars },
+            },
+          }
+        : state,
+    );
+  }, []);
+
+  const slashHandlersRef = useRef<{
+    sendMessageContent: (text: string) => Promise<void>;
+    triggerAssistantReply: () => Promise<void>;
+    handleContinue: () => Promise<void>;
+    handleImpersonate: () => Promise<void>;
+    handleRegenerate: () => Promise<void>;
+  }>({
+    sendMessageContent: async () => {},
+    triggerAssistantReply: async () => {},
+    handleContinue: async () => {},
+    handleImpersonate: async () => {},
+    handleRegenerate: async () => {},
+  });
+
+  /** 构建统一 STscript 斜杠命令执行上下文（聊天输入 / Quick Replies / Tavern Helper 卡片共用） */
+  const buildSlashContext = useCallback((): SlashCommandContext => {
+    const getGlobalVars = (): Record<string, unknown> => {
+      if (typeof window === "undefined") return {};
+      try {
+        return JSON.parse(window.localStorage.getItem("st_global_vars") || "{}") as Record<string, unknown>;
+      } catch {
+        return {};
       }
-    }
+    };
+    const setGlobalVars = (vars: Record<string, unknown>) => {
+      if (typeof window === "undefined") return;
+      window.localStorage.setItem("st_global_vars", JSON.stringify(vars));
+    };
 
-    // 检查连接状态
+    return {
+      getChatVars: () =>
+        ((useChatStore.getState().currentChat?.metadata?.variables as Record<string, unknown> | undefined) ?? {}),
+      setChatVars: async (vars) => {
+        const chat = useChatStore.getState().currentChat;
+        if (!chat?.id) return;
+        const meta = { ...(chat.metadata ?? {}), variables: vars };
+        useChatStore.setState((s) => (s.currentChat ? { currentChat: { ...s.currentChat, metadata: meta } } : s));
+        await fetch(`/api/chats/${chat.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ metadata: meta }),
+        }).catch(() => {});
+        void eventSource.emit(event_types.VARIABLE_UPDATED, vars);
+      },
+      getGlobalVars,
+      setGlobalVars,
+      notify: (msg, level = "info") => toast[level](msg),
+      actions: {
+        sendUserMessage: async (text) => {
+          await slashHandlersRef.current.sendMessageContent(text);
+        },
+        sendAs: async (name, text) => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const m = await persistMessage(chat.id, {
+            name,
+            isUser: false,
+            content: text,
+            role: "assistant",
+          });
+          if (m) addMessage(m);
+        },
+        addSystemMessage: async (text) => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const m = await persistMessage(chat.id, {
+            name: "System",
+            isUser: false,
+            content: text,
+            role: "system",
+            isSystem: true,
+          });
+          if (m) addMessage(m);
+        },
+        renameLastMessage: async (name) => {
+          const chat = useChatStore.getState().currentChat;
+          const last = chat?.messages[chat.messages.length - 1];
+          if (!last) return;
+          useChatStore.getState().patchMessage(last.id, { name });
+        },
+        clearChat: async () => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const ok = await useUiStore.getState().openDialog({
+            type: "confirm",
+            title: "清空会话",
+            message: "确定要清空当前会话的所有消息吗？",
+          });
+          if (!ok) return;
+          for (const m of chat.messages) await deleteMessage(chat.id, m.id);
+          toast.success("已清空会话");
+        },
+        hideMessages: async (n) => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const visible = chat.messages.filter((m) => !m.isSystem).slice(-n);
+          for (const m of visible) await setMessageHidden(chat.id, m.id, true);
+          toast.info(`已隐藏 ${visible.length} 条消息`);
+        },
+        unhideMessages: async (n) => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const hidden = chat.messages.filter((m) => m.isSystem).slice(-n);
+          for (const m of hidden) await setMessageHidden(chat.id, m.id, false);
+          toast.info(`已取消隐藏 ${hidden.length} 条消息`);
+        },
+        deleteMessages: async (n) => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const toDel = chat.messages.slice(-n);
+          for (const m of toDel) await deleteMessage(chat.id, m.id);
+          toast.info(`已删除 ${toDel.length} 条消息`);
+        },
+        continueGen: async () => {
+          await slashHandlersRef.current.handleContinue();
+        },
+        impersonate: async () => {
+          await slashHandlersRef.current.handleImpersonate();
+        },
+        triggerGen: async () => {
+          if (isGroupChat) {
+            setIsGenerating(true);
+            const ac = new AbortController();
+            abortControllerRef.current = ac;
+            try {
+              await groupGen.runGroupGeneration({ type: "auto", signal: ac.signal });
+            } finally {
+              setIsGenerating(false);
+              abortControllerRef.current = null;
+            }
+          } else {
+            const list = useChatStore.getState().currentChat?.messages ?? [];
+            const last = list[list.length - 1];
+            if (last && last.role === "assistant") {
+              await slashHandlersRef.current.handleRegenerate();
+            } else {
+              await slashHandlersRef.current.triggerAssistantReply();
+            }
+          }
+        },
+        createBranch: async () => {
+          const chat = useChatStore.getState().currentChat;
+          const last = chat?.messages[chat.messages.length - 1];
+          if (!last || !chat?.id) return;
+          const newId = await createBranch(chat.id, last.id);
+          if (newId) {
+            const ok = await useUiStore.getState().openDialog({
+              type: "confirm",
+              title: "分支已创建",
+              message: "是否立即切换到新分支？",
+            });
+            if (ok) await useChatStore.getState().loadChat(newId);
+          }
+        },
+        goToMessage: (idx) => {
+          const list = useChatStore.getState().currentChat?.messages ?? [];
+          if (idx < 1 || idx > list.length) {
+            toast.warning(`消息序号超出范围 (1~${list.length})`);
+            return;
+          }
+          document
+            .getElementById(`msg-${list[idx - 1].id}`)
+            ?.scrollIntoView({ behavior: "smooth", block: "center" });
+        },
+        setAuthorsNote: async (text, depth) => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const meta = {
+            ...(chat.metadata ?? {}),
+            note_prompt: text,
+            ...(depth !== undefined ? { note_depth: depth } : {}),
+          };
+          useChatStore.setState((s) => (s.currentChat ? { currentChat: { ...s.currentChat, metadata: meta } } : s));
+          await fetch(`/api/chats/${chat.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ metadata: meta }),
+          }).catch(() => {});
+        },
+        speakLast: (text) => {
+          if (text) {
+            speakText(text);
+            return;
+          }
+          const last = [...(useChatStore.getState().currentChat?.messages ?? [])]
+            .reverse()
+            .find((m) => m.role === "assistant");
+          if (last) speakText(last.content);
+        },
+        exportChat: (fmt = "jsonl") => {
+          const chat = useChatStore.getState().currentChat;
+          if (!chat?.id) return;
+          const a = document.createElement("a");
+          a.href = `/api/chats/${chat.id}/export?format=${encodeURIComponent(fmt)}`;
+          a.click();
+        },
+        showModelInfo: () =>
+          `当前模型：${activeModel || "未选择"} | 提供商：${activeProvider} | 模式：${config.activeCategory}`,
+        estimateTokens: (argText) => {
+          const text =
+            argText ||
+            (useChatStore.getState().currentChat?.messages ?? []).map((m) => m.content).join("\n");
+          let cjk = 0;
+          let other = 0;
+          for (const ch of text) {
+            if (/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(ch)) cjk++;
+            else other++;
+          }
+          const est = Math.ceil(cjk / 1.5 + other / 4);
+          return `字符数：${text.length.toLocaleString()} · 估算 Token：~${est.toLocaleString()}`;
+        },
+        getMacroContext: () => ({
+          user: activePersona?.name || "User",
+          char: currentCharacter?.name || "Assistant",
+          persona: activePersona?.description ?? "",
+          model: activeModel,
+        }),
+      },
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeModel, activeProvider, config.activeCategory, activePersona, currentCharacter, isGroupChat, speakText]);
+
+  const sendMessageContent = async (userContentRaw: string) => {
+    const userContent = userContentRaw.trim();
+    if (!userContent && attachments.length === 0) return;
+
     if (!activeModel) {
-      alert("Please select a model in Settings > API Connections first.");
+      toast.warning("请先在「API 连接配置」中选择模型");
       return;
     }
 
-    const userContent = input.trim();
-    setInput("");
-
-    // 【群聊分支】检测到 groupId 则走多角色生成流程
+    // 【群聊分支】
     if (isGroupChat) {
       setIsGenerating(true);
       const abortController = new AbortController();
@@ -562,7 +681,7 @@ export function ChatArea() {
           userContent,
           type: "normal",
           signal: abortController.signal,
-          onError: (m) => console.warn("[group] error:", m),
+          onError: (m) => toast.error(`群聊生成失败: ${m}`),
         });
       } finally {
         setIsGenerating(false);
@@ -572,9 +691,9 @@ export function ChatArea() {
     }
 
     const chatId = currentChat?.id;
+    const currentAttach = [...attachments];
+    const userName = activePersona?.name || "User";
 
-    // 添加用户消息 (UI 即时显示)
-    const userName = "User";
     const userMsg: Parameters<typeof addMessage>[0] = {
       id: crypto.randomUUID(),
       name: userName,
@@ -582,67 +701,91 @@ export function ChatArea() {
       role: "user",
       content: userContent,
       createdAt: new Date(),
-      extra: attachments.length > 0 ? { files: attachments } : undefined,
+      extra: currentAttach.length > 0 ? { files: currentAttach } : undefined,
     };
     addMessage(userMsg);
+    void eventSource.emit(event_types.MESSAGE_SENT, userMsg);
 
-    // 持久化用户消息
     if (chatId) {
-      persistMessage(chatId, {
-        name: userName,
-        isUser: true,
-        content: userContent,
-        role: "user",
-        extra: attachments.length > 0 ? { files: attachments } : undefined,
-      }, userMsg.id);
+      void persistMessage(
+        chatId,
+        {
+          name: userName,
+          isUser: true,
+          content: userContent,
+          role: "user",
+          extra: currentAttach.length > 0 ? { files: currentAttach } : undefined,
+        },
+        userMsg.id,
+      );
     }
 
-    // 发送后清空附件
     setAttachments([]);
+    await triggerAssistantReply();
+  };
 
-    // 添加空的助手消息 (流式填充)
+  /** 基于当前聊天历史直接触发一次新的 AI 回复（供普通发送与 TavernHelper `/trigger` 共用） */
+  const triggerAssistantReply = async () => {
+    if (!activeModel) {
+      toast.warning("请先在「API 连接配置」中选择模型");
+      return;
+    }
+
+    const chatId = useChatStore.getState().currentChat?.id;
     const charName = currentCharacter?.name ?? "Assistant";
     const assistantMsgId = crypto.randomUUID();
+    const genStarted = new Date().toISOString();
+
+    // 触发角色内嵌 TavernHelper 脚本的生成前事件（如海潮调度器 injectPrompts）
+    await eventSource.emit(event_types.GENERATION_AFTER_COMMANDS, { type: "normal" });
+    await eventSource.emit(event_types.GENERATE_BEFORE_COMBINE_PROMPTS, { type: "normal" });
+    const dynamicInjections = collectInjectedPrompts(true);
+
     addMessage({
       id: assistantMsgId,
       name: charName,
       isUser: false,
       role: "assistant",
       content: "",
+      genStarted,
       createdAt: new Date(),
     });
 
     setIsGenerating(true);
+    void eventSource.emit(event_types.GENERATION_STARTED, { type: "normal" });
 
     try {
       const abortController = new AbortController();
       abortControllerRef.current = abortController;
 
-      // 构造消息历史
-      const chatMessages = [...messages, { role: "user" as const, content: userContent }].map(
-        (m) => ({ role: m.role, content: m.content })
-      );
-
-      // 系统提示（宏替换）+ 作者注释注入
-      const _rawSys1 = currentCharacter?.systemPrompt || currentCharacter?.description || undefined;
-      const notePrompt1 = currentChat?.metadata?.note_prompt;
-      let systemPrompt = _rawSys1 ? replaceMacros(_rawSys1, { user: activePersona?.name || "User", char: currentCharacter?.name ?? "Assistant", persona: activePersona?.descriptionPosition !== 9 ? activePersona?.description ?? "" : "" }) : undefined;
-      if (notePrompt1) { systemPrompt = systemPrompt ? `${systemPrompt}\n${notePrompt1}` : notePrompt1; }
+      const latestMsgs = useChatStore.getState().currentChat?.messages ?? [];
+      const historyForApi = latestMsgs
+        .filter((m) => m.id !== assistantMsgId)
+        .map((m) => ({
+          id: m.id,
+          role: m.role,
+          name: m.name,
+          content: m.content,
+          isUser: m.isUser,
+          isSystem: m.isSystem,
+          attachments: m.extra?.files,
+        }));
 
       const useTextgen = config.activeCategory === "text_completion";
       const response = useTextgen
-        ? await callTextgen(chatMessages, systemPrompt, abortController.signal)
+        ? await callTextgen(
+            historyForApi.filter((m) => !m.isSystem).map((m) => ({ role: m.role, content: m.content })),
+            currentCharacter?.systemPrompt || currentCharacter?.description || undefined,
+            abortController.signal,
+          )
         : await fetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              messages: chatMessages,
-              provider: activeProvider,
-              model: activeModel,
-              systemPrompt,
-              customBaseURL: activeBaseUrl || undefined,
-              worldInfo: buildWorldInfoPayload(),
-            }),
+            body: JSON.stringify(
+              buildChatRequestBody(historyForApi, {
+                extraInjections: dynamicInjections.length > 0 ? dynamicInjections : undefined,
+              }),
+            ),
             signal: abortController.signal,
           });
 
@@ -651,23 +794,57 @@ export function ChatArea() {
         throw new Error(error?.error || "Generation failed");
       }
 
-      // 流式读取
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No response body");
 
-      const fullContent = useTextgen
-        ? await consumeTextgenStream(reader, { onChunk: (s) => updateLastMessage(s) })
-        : await consumePlainTextStream(reader, { onChunk: (s) => updateLastMessage(s) });
+      let fullContent = "";
+      let extraMeta: Record<string, unknown> = { api: activeProvider, model: activeModel };
 
-      // 流式完成后持久化 assistant 消息
-      if (chatId && fullContent) {
-        persistMessage(chatId, {
-          name: charName,
-          isUser: false,
+      if (useTextgen) {
+        fullContent = await consumeTextgenStream(reader, { onChunk: (s) => updateLastMessage(s) });
+      } else {
+        const ndRes = await consumeChatNdjsonStream(reader, {
+          onChunk: (s) => updateLastMessage(s),
+          onReasoning: (r) => {
+            useChatStore.getState().patchMessage(assistantMsgId, {
+              extra: { api: activeProvider, model: activeModel, reasoning: r },
+            });
+          },
+          onMeta: (m) => syncReturnedVariables(m.updatedVariables),
+        });
+        fullContent = ndRes.content;
+        extraMeta = {
+          api: activeProvider,
+          model: activeModel,
+          ...(ndRes.reasoning ? { reasoning: ndRes.reasoning } : {}),
+          ...(ndRes.reasoningDuration ? { reasoning_duration: ndRes.reasoningDuration } : {}),
+          ...(ndRes.timeToFirstToken ? { time_to_first_token: ndRes.timeToFirstToken } : {}),
+          ...(ndRes.tokenCount ? { token_count: ndRes.tokenCount } : {}),
+          ...(ndRes.finishReason ? { finish_reason: ndRes.finishReason } : {}),
+        };
+        useChatStore.getState().patchMessage(assistantMsgId, {
           content: fullContent,
-          role: "assistant",
-          extra: { api: activeProvider, model: activeModel },
-        }, assistantMsgId);
+          genFinished: new Date().toISOString(),
+          extra: extraMeta,
+        });
+      }
+
+      const genFinished = new Date().toISOString();
+      if (chatId && (fullContent || extraMeta.reasoning)) {
+        const saved = await persistMessage(
+          chatId,
+          {
+            name: charName,
+            isUser: false,
+            content: fullContent,
+            role: "assistant",
+            genStarted,
+            genFinished,
+            extra: extraMeta,
+          },
+          assistantMsgId,
+        );
+        void eventSource.emit(event_types.MESSAGE_RECEIVED, saved ?? { id: assistantMsgId, content: fullContent });
       }
     } catch (error: unknown) {
       if (error instanceof Error && error.name === "AbortError") {
@@ -675,10 +852,41 @@ export function ChatArea() {
       } else {
         const errMsg = error instanceof Error ? error.message : "Unknown error";
         updateLastMessage(`[Error: ${errMsg}]`);
+        toast.error(errMsg, "生成失败");
       }
     } finally {
       setIsGenerating(false);
       abortControllerRef.current = null;
+      void eventSource.emit(event_types.GENERATION_ENDED);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if ((!input.trim() && attachments.length === 0) || isGenerating) return;
+
+    const raw = input.trim();
+
+    // 斜杠命令 / STscript 优先处理（支持 | 管道与第三方插件命令）
+    if (raw.startsWith("/")) {
+      setInput("");
+      const res = await executeSlashScript(raw, buildSlashContext());
+      if (res.handled) return;
+    }
+
+    setInput("");
+    await sendMessageContent(raw);
+  };
+
+  const handleExecuteQuickReply = async (entry: QuickReplyEntry) => {
+    const msg = (entry.message || "").trim();
+    if (!msg) return;
+    if (msg.startsWith("/")) {
+      await executeSlashScript(msg, buildSlashContext());
+    } else if (entry.preventAutoExecute) {
+      setInput((prev) => (prev ? `${prev}\n${msg}` : msg));
+    } else {
+      await sendMessageContent(msg);
     }
   };
 
@@ -694,18 +902,28 @@ export function ChatArea() {
       lastMsg: ChatMessage,
       newSwipeId: number,
       signal: AbortSignal,
-    ): Promise<{ content: string; aborted: boolean; error?: string }> => {
+    ): Promise<{
+      content: string;
+      aborted: boolean;
+      error?: string;
+      reasoning?: string;
+      reasoningDuration?: number;
+      timeToFirstToken?: number;
+      tokenCount?: number;
+      finishReason?: string;
+    }> => {
       const useTextgen = config.activeCategory === "text_completion";
       const chatMessages = messages
         .slice(0, -1)
-        .map((m) => ({ role: m.role, content: m.content }));
-      const _rawSys2 =
-        currentCharacter?.systemPrompt ||
-        currentCharacter?.description ||
-        undefined;
-      const notePrompt2 = currentChat?.metadata?.note_prompt;
-      let systemPrompt = _rawSys2 ? replaceMacros(_rawSys2, { user: activePersona?.name || "User", char: currentCharacter?.name ?? "Assistant", persona: activePersona?.descriptionPosition !== 9 ? activePersona?.description ?? "" : "" }) : undefined;
-      if (notePrompt2) { systemPrompt = systemPrompt ? `${systemPrompt}\n${notePrompt2}` : notePrompt2; }
+        .map((m) => ({
+          id: m.id,
+          role: m.role,
+          name: m.name,
+          content: m.content,
+          isUser: m.isUser,
+          isSystem: m.isSystem,
+          attachments: m.extra?.files,
+        }));
 
       let fullContent = "";
 
@@ -728,18 +946,15 @@ export function ChatArea() {
 
       try {
         const response = useTextgen
-          ? await callTextgen(chatMessages, systemPrompt, signal)
+          ? await callTextgen(
+              chatMessages.filter((m) => !m.isSystem).map((m) => ({ role: m.role, content: m.content })),
+              currentCharacter?.systemPrompt || currentCharacter?.description || undefined,
+              signal,
+            )
           : await fetch("/api/chat", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                messages: chatMessages,
-                provider: activeProvider,
-                model: activeModel,
-                systemPrompt,
-                customBaseURL: activeBaseUrl || undefined,
-                worldInfo: buildWorldInfoPayload(),
-              }),
+              body: JSON.stringify(buildChatRequestBody(chatMessages)),
               signal,
             });
 
@@ -751,10 +966,23 @@ export function ChatArea() {
         const reader = response.body?.getReader();
         if (!reader) throw new Error("No response body");
 
-        const result = useTextgen
-          ? await consumeTextgenStream(reader, { onChunk })
-          : await consumePlainTextStream(reader, { onChunk });
-        return { content: result, aborted: false };
+        if (useTextgen) {
+          const textResult = await consumeTextgenStream(reader, { onChunk });
+          return { content: textResult, aborted: false };
+        }
+        const ndRes = await consumeChatNdjsonStream(reader, {
+          onChunk,
+          onMeta: (m) => syncReturnedVariables(m.updatedVariables),
+        });
+        return {
+          content: ndRes.content,
+          aborted: false,
+          reasoning: ndRes.reasoning,
+          reasoningDuration: ndRes.reasoningDuration,
+          timeToFirstToken: ndRes.timeToFirstToken,
+          tokenCount: ndRes.tokenCount,
+          finishReason: ndRes.finishReason,
+        };
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") {
           return { content: fullContent, aborted: true };
@@ -767,11 +995,9 @@ export function ChatArea() {
       messages,
       config.activeCategory,
       currentCharacter,
-      activeProvider,
-      activeModel,
-      activeBaseUrl,
       callTextgen,
-      buildWorldInfoPayload,
+      buildChatRequestBody,
+      syncReturnedVariables,
     ],
   );
 
@@ -894,6 +1120,17 @@ export function ChatArea() {
           }
         });
         const activeId = swipeIds[0];
+        const primaryRes = results[0];
+        const cleanedExtra: Record<string, unknown> = {
+          ...(cur.extra ?? {}),
+          api: activeProvider,
+          model: activeModel,
+          reasoning: primaryRes?.reasoning || undefined,
+          reasoning_duration: primaryRes?.reasoningDuration || undefined,
+          time_to_first_token: primaryRes?.timeToFirstToken || undefined,
+          token_count: primaryRes?.tokenCount || undefined,
+          finish_reason: primaryRes?.finishReason || undefined,
+        };
         await updateMessage(currentChat.id, lastMsg.id, {
           content: swipes[activeId],
           swipes,
@@ -901,11 +1138,7 @@ export function ChatArea() {
           swipeInfo,
           genStarted: startedAt,
           genFinished: finishedAt,
-          extra: {
-            ...(cur.extra ?? {}),
-            api: activeProvider,
-            model: activeModel,
-          },
+          extra: cleanedExtra,
         });
       }
     } finally {
@@ -952,17 +1185,14 @@ export function ChatArea() {
       abortControllerRef.current = abortController;
 
       const useTextgen = config.activeCategory === "text_completion";
-      const chatMessages = messages.map((m) => ({ role: m.role, content: m.content }));
-      const _rawSys3 =
-        currentCharacter?.systemPrompt || currentCharacter?.description || undefined;
-      const notePrompt3 = currentChat?.metadata?.note_prompt;
-      let systemPrompt = _rawSys3 ? replaceMacros(_rawSys3, { user: activePersona?.name || "User", char: currentCharacter?.name ?? "Assistant", persona: activePersona?.descriptionPosition !== 9 ? activePersona?.description ?? "" : "" }) : undefined;
-      if (notePrompt3) { systemPrompt = systemPrompt ? `${systemPrompt}\n${notePrompt3}` : notePrompt3; }
-      // 追加一条 system 提示让模型从中间接着写
-      chatMessages.push({
-        role: "system",
-        content: "[Continue the previous response without repeating it. Pick up exactly where it left off.]",
-      });
+      const chatMessages = messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        name: m.name,
+        content: m.content,
+        isUser: m.isUser,
+        isSystem: m.isSystem,
+      }));
 
       const onChunk = (s: string) => {
         const cur = useChatStore
@@ -979,18 +1209,15 @@ export function ChatArea() {
       };
 
       const response = useTextgen
-        ? await callTextgen(chatMessages, systemPrompt, abortController.signal)
+        ? await callTextgen(
+            chatMessages.filter((m) => !m.isSystem).map((m) => ({ role: m.role, content: m.content })),
+            currentCharacter?.systemPrompt || currentCharacter?.description || undefined,
+            abortController.signal,
+          )
         : await fetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              messages: chatMessages,
-              provider: activeProvider,
-              model: activeModel,
-              systemPrompt,
-              customBaseURL: activeBaseUrl || undefined,
-              worldInfo: buildWorldInfoPayload(),
-            }),
+            body: JSON.stringify(buildChatRequestBody(chatMessages, { generationType: "continue", streamFormat: "ndjson" })),
             signal: abortController.signal,
           });
 
@@ -1001,9 +1228,18 @@ export function ChatArea() {
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No response body");
 
-      const continued = useTextgen
-        ? await consumeTextgenStream(reader, { onChunk })
-        : await consumePlainTextStream(reader, { onChunk });
+      let continued = "";
+      let nextFinishReason: string | undefined;
+      if (useTextgen) {
+        continued = await consumeTextgenStream(reader, { onChunk });
+      } else {
+        const ndRes = await consumeChatNdjsonStream(reader, {
+          onChunk,
+          onMeta: (m) => syncReturnedVariables(m.updatedVariables),
+        });
+        continued = ndRes.content;
+        nextFinishReason = ndRes.finishReason;
+      }
 
       const finalContent = baseContent + continued;
       const cur = useChatStore
@@ -1013,9 +1249,14 @@ export function ChatArea() {
         const swipes = Array.isArray(cur.swipes) ? [...cur.swipes] : [finalContent];
         const swipeId = cur.swipeId ?? 0;
         if (swipes.length > swipeId) swipes[swipeId] = finalContent;
+        const mergedExtra = {
+          ...(cur.extra ?? {}),
+          ...(nextFinishReason ? { finish_reason: nextFinishReason } : { finish_reason: "stop" }),
+        };
         await updateMessage(currentChat.id, lastMsg.id, {
           content: finalContent,
           swipes,
+          extra: mergedExtra,
           genFinished: new Date().toISOString(),
         });
       }
@@ -1064,33 +1305,27 @@ export function ChatArea() {
       abortControllerRef.current = abortController;
 
       const useTextgen = config.activeCategory === "text_completion";
-      const chatMessages = messages.map((m) => ({ role: m.role, content: m.content }));
-      const _rawSys4 =
-        currentCharacter?.systemPrompt || currentCharacter?.description || "";
-      const notePrompt4 = currentChat?.metadata?.note_prompt;
-      const baseSys = replaceMacros(_rawSys4, { user: activePersona?.name || "User", char: currentCharacter?.name ?? "Assistant", persona: activePersona?.descriptionPosition !== 9 ? activePersona?.description ?? "" : "" });
-      const userName = activePersona?.name || "User";
-      const systemPrompt =
-        `${[baseSys, notePrompt4].filter(Boolean).join("\n")}\n\n[INSTRUCTION: Write the next reply on behalf of ${userName} (the user). Stay in character context but speak in first person as the user. Keep it concise and natural.]`.trim();
-      chatMessages.push({
-        role: "system",
-        content: `Write the next reply for ${userName} only. Do not narrate the assistant.`,
-      });
+      const chatMessages = messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        name: m.name,
+        content: m.content,
+        isUser: m.isUser,
+        isSystem: m.isSystem,
+      }));
 
       const onChunk = (s: string) => setInput(s);
 
       const response = useTextgen
-        ? await callTextgen(chatMessages, systemPrompt, abortController.signal)
+        ? await callTextgen(
+            chatMessages.filter((m) => !m.isSystem).map((m) => ({ role: m.role, content: m.content })),
+            currentCharacter?.systemPrompt || currentCharacter?.description || undefined,
+            abortController.signal,
+          )
         : await fetch("/api/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              messages: chatMessages,
-              provider: activeProvider,
-              model: activeModel,
-              systemPrompt,
-              customBaseURL: activeBaseUrl || undefined,
-            }),
+            body: JSON.stringify(buildChatRequestBody(chatMessages, { generationType: "impersonate", streamFormat: "text" })),
             signal: abortController.signal,
           });
 
@@ -1115,6 +1350,19 @@ export function ChatArea() {
     }
   };
 
+  // 同步最新动作引用到 slashHandlersRef 与全局 TavernHelper 上下文
+  useEffect(() => {
+    slashHandlersRef.current = {
+      sendMessageContent,
+      triggerAssistantReply,
+      handleContinue,
+      handleImpersonate,
+      handleRegenerate,
+    };
+    bindTavernHelperSlashContext(buildSlashContext);
+    return () => bindTavernHelperSlashContext(null);
+  });
+
   // 拖拽上传处理
   const handleDragFiles = async (fileList: FileList) => {
     const files = Array.from(fileList);
@@ -1137,13 +1385,36 @@ export function ChatArea() {
     setAttachments((prev) => [...prev, ...next]);
   };
 
+  const ambientAvatarUrl =
+    ambientBackdrop && currentCharacter?.avatar && currentCharacter.avatar !== "none"
+      ? currentCharacter.avatar.startsWith("data:") ||
+        currentCharacter.avatar.startsWith("http") ||
+        currentCharacter.avatar.startsWith("/")
+        ? currentCharacter.avatar
+        : `/api/characters/avatar/${currentCharacter.avatar}`
+      : null;
+
   return (
     <div
-      className="relative flex flex-col h-full"
+      className="relative flex flex-col h-full overflow-hidden"
       onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
       onDragLeave={(e) => { e.preventDefault(); if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false); }}
       onDrop={(e) => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files.length) handleDragFiles(e.dataTransfer.files); }}
     >
+      {/* 角色立绘微光氛围背景（极低透明度模糊光晕，提升剧场代入感同时不干扰正文对比度） */}
+      {ambientAvatarUrl && (
+        <div className="pointer-events-none absolute inset-0 z-0 overflow-hidden select-none">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={ambientAvatarUrl}
+            alt=""
+            aria-hidden="true"
+            className="w-full h-full object-cover object-center opacity-[0.12] blur-3xl scale-110 saturate-125"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-background/70 via-background/82 to-background/95" />
+        </div>
+      )}
+
       <DragOverlay visible={dragOver} />
       {/* 消息搜索栏 */}
       <ChatSearchBar
@@ -1157,16 +1428,16 @@ export function ChatArea() {
 
       {/* Connection Warning */}
       {!isConnected && activeProvider && (
-        <div className="bg-yellow-900/30 border-b border-yellow-700 px-4 py-2 text-xs text-yellow-400 flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-yellow-500" />
-          Not connected to API. Go to <a href="/settings" className="underline">Settings</a> to configure.
+        <div className="relative z-10 bg-amber-950/50 border-b border-amber-500/30 px-4 py-2 text-xs text-amber-300 flex items-center gap-2">
+          <span className="w-2 h-2 rounded-full bg-amber-400" />
+          尚未连接模型接口，请前往 <a href="/settings" className="underline font-medium">API 连接配置</a> 连接后再试。
         </div>
       )}
       {currentChat?.groupId && null}
 
-      {/* Author's Note 快捷编辑 */}
-      {currentChat?.id && (
-        <div className="border-b border-border/60 px-4 py-1 text-[11px] text-muted-foreground flex items-center gap-2">
+      {/* Author's Note 快捷编辑（沉浸模式下隐藏以保留最大阅读视野） */}
+      {!focusMode && currentChat?.id && (
+        <div className="relative z-10 border-b border-border/50 bg-background/55 backdrop-blur-xs px-4 py-1 text-[11px] text-muted-foreground flex items-center gap-2">
           <span className="shrink-0">作者注释:</span>
           <input
             value={currentChat.metadata?.note_prompt ?? ""}
@@ -1201,7 +1472,7 @@ export function ChatArea() {
       )}
 
       {/* World Info indicator */}
-      {(() => {
+      {!focusMode && (() => {
         const globalIds = wiSettings.globalSelect ?? [];
         const characterBookId = currentCharacter?.worldInfoBookId ?? null;
         const chatBookIds = currentChat?.metadata?.world_info_book_ids ?? [];
@@ -1214,7 +1485,7 @@ export function ChatArea() {
         const chatNames = chatBookIds.map(nameOf).filter(Boolean);
 
         return (
-          <div className="border-b border-border px-4 py-1.5 text-xs text-muted-foreground flex items-center gap-2 flex-wrap">
+          <div className="relative z-10 border-b border-border/50 bg-background/50 backdrop-blur-xs px-4 py-1.5 text-xs text-muted-foreground flex items-center gap-2 flex-wrap">
             <BookOpen size={12} />
             <span>世界书已激活：</span>
             {globalNames.length > 0 && (
@@ -1249,13 +1520,34 @@ export function ChatArea() {
       <div
         ref={messagesContainerRef}
         onScroll={handleScroll}
-        className="relative flex-1 min-h-0 overflow-y-auto p-4 space-y-4"
+        className="relative z-10 flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5"
       >
         {messages.length === 0 && (
-          <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
-            {currentCharacter
-              ? `开始与 ${currentCharacter.name} 对话吧`
-              : "选择一个角色开始对话，或直接输入消息"}
+          <div className="flex flex-col items-center justify-center h-full text-center max-w-md mx-auto py-12 space-y-4">
+            {ambientAvatarUrl && (
+              <button
+                type="button"
+                onClick={() => openPortraitLightbox(ambientAvatarUrl, currentCharacter?.name)}
+                className="w-28 h-36 rounded-2xl overflow-hidden border border-primary/30 shadow-2xl cursor-zoom-in hover:scale-[1.02] transition-transform"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={ambientAvatarUrl}
+                  alt={currentCharacter?.name ?? ""}
+                  className="w-full h-full object-cover object-top"
+                />
+              </button>
+            )}
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold text-foreground">
+                {currentCharacter ? currentCharacter.name : "欢迎来到酒馆剧场"}
+              </h2>
+              <p className="text-sm text-muted-foreground leading-relaxed">
+                {currentCharacter
+                  ? "在下方输入你的行动或台词，或者点击快捷推进开启这段故事。"
+                  : "从左侧选择一张角色卡，或导入你的 PNG / CHARX 角色卡开始互动小说。"}
+              </p>
+            </div>
           </div>
         )}
         {messages.map((message, idx) => {
@@ -1272,9 +1564,16 @@ export function ChatArea() {
             <MessageBubble
               message={message}
               character={msgChar}
+              depth={messages.length - 1 - idx}
+              slashContext={buildSlashContext()}
               isLast={isLast}
               streaming={streaming}
               generating={isGenerating}
+              onContinue={
+                isLast && message.role === "assistant"
+                  ? () => void handleContinue()
+                  : undefined
+              }
               highlightText={searchQuery}
               selectable={multiSelectMode}
               selected={selectedIds.has(message.id)}
@@ -1478,8 +1777,18 @@ export function ChatArea() {
       )}
 
       {/* Input Area */}
-      <div className="border-t border-border bg-background/95 backdrop-blur-sm px-3 sm:px-4 py-3">
-        <form onSubmit={handleSubmit} className="max-w-3xl mx-auto">
+      <div className="relative z-10 border-t border-border/70 bg-background/88 backdrop-blur-md px-4 sm:px-6 lg:px-8 py-3">
+        <form
+          onSubmit={handleSubmit}
+          style={{ maxWidth: "var(--rp-max-width, 920px)" }}
+          className="mx-auto"
+        >
+          {/* Quick Replies 快捷回复栏 */}
+          <QuickReplyBar
+            characterId={currentCharacter?.id}
+            disabled={isGenerating}
+            onExecute={(entry) => void handleExecuteQuickReply(entry)}
+          />
           {/* 隐藏的文件选择器 */}
           <input
             ref={fileInputRef}
@@ -1584,10 +1893,15 @@ export function ChatArea() {
               </div>
             )}
 
-            {/* textarea：带自适应高度，无 border，面积更大 */}
+            {/* textarea：对齐原版 #send_textarea，兼容前端卡片「填入/追加输入框」 */}
             <textarea
+              id="send_textarea"
               ref={textareaRef}
               value={input}
+              onInput={(e) => {
+                const val = (e.currentTarget as HTMLTextAreaElement).value;
+                if (val !== input) setInput(val);
+              }}
               onChange={(e) => {
                 const val = e.target.value;
                 setInput(val);
@@ -1669,12 +1983,12 @@ export function ChatArea() {
               placeholder={
                 isConnected
                   ? isGroupChat
-                    ? "输入消息 / 输入 @ 提及角色 / 输入 / 查看命令…"
-                    : "输入消息 / 输入 / 可查看斜杠命令…"
-                  : "未连接 API。请到 Settings 里配置后再试。"
+                    ? "输入你的行动或对话 · @ 提及角色 · / 斜杠命令…"
+                    : "输入你的行动、对话或心理描写…（或直接点右下角「推进剧情」）"
+                  : "未连接 API。请先到「API 连接配置」完成连接。"
               }
               rows={1}
-              className="block w-full resize-none bg-transparent px-4 pt-3 pb-2 text-sm leading-relaxed focus:outline-none placeholder:text-muted-foreground/50 min-h-[64px] max-h-[300px]"
+              className="block w-full resize-none bg-transparent px-4 pt-3.5 pb-2.5 text-[15px] leading-relaxed focus:outline-none placeholder:text-muted-foreground/55 min-h-[68px] max-h-[300px]"
             />
 
             {/* 底部 toolbar */}
@@ -1771,18 +2085,31 @@ export function ChatArea() {
                     variant="destructive"
                     size="sm"
                     onClick={handleStop}
-                    className="gap-1"
+                    className="gap-1.5 px-3.5"
                     title="中止生成"
                   >
                     <Square size={14} />
                     <span>停止</span>
                   </Button>
+                ) : !input.trim() && attachments.length === 0 && messages.length > 0 ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => void sendMessageContent("继续推进当前剧情，保持细腻的氛围、动作与对话描写。")}
+                    disabled={!isConnected}
+                    className="gap-1.5 px-3.5"
+                    title="无需手动输入「继续」，一键推进下一段剧情"
+                  >
+                    <Play size={13} />
+                    <span>推进剧情</span>
+                  </Button>
                 ) : (
                   <Button
+                    id="send_but"
                     type="submit"
                     size="sm"
                     disabled={!input.trim() && attachments.length === 0}
-                    className="gap-1"
+                    className="gap-1.5 px-3.5"
                     title="发送 (Enter)"
                   >
                     <Send size={14} />

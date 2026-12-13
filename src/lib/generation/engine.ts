@@ -28,6 +28,8 @@ export interface GenerationConfig {
   activeProvider: string;
   activeModel: string;
   activeBaseUrl: string;
+  thinkingMode?: "off" | "auto" | "low" | "medium" | "high";
+  maxTokens?: number;
   textgenSettings: Record<string, unknown>;
   formatting: FormattingGlobal;
   contextTpl: ContextTemplate;
@@ -189,6 +191,9 @@ export async function callTextCompletionAPI(opts: GenerateOptions): Promise<Resp
       model: config.activeModel || undefined,
       prompt,
       settings: mergedSettings,
+      worldInfo: opts.worldInfo
+        ? { ...opts.worldInfo, chatTexts: opts.history.map((m) => `${m.role}: ${m.content}`) }
+        : undefined,
     }),
     signal,
   });
@@ -198,15 +203,12 @@ export async function callTextCompletionAPI(opts: GenerateOptions): Promise<Resp
  * 调用 Chat Completion API，返回 stream Response
  */
 export async function callChatCompletionAPI(opts: GenerateOptions): Promise<Response> {
-  const { config, signal, character } = opts;
-  const macros = buildMacroContext(opts);
+  const { config, signal, character, persona } = opts;
 
-  // 宏替换 systemPrompt
-  let rawSystem = character.systemPrompt || character.description || "";
+  let sysPrompt = character.systemPrompt || "";
   if (opts.groupSystemPrefix) {
-    rawSystem = `${opts.groupSystemPrefix}\n\n${rawSystem}`;
+    sysPrompt = `${opts.groupSystemPrefix}\n\n${sysPrompt}`;
   }
-  const systemPrompt = replaceMacros(rawSystem, macros);
 
   return fetch("/api/chat", {
     method: "POST",
@@ -216,11 +218,28 @@ export async function callChatCompletionAPI(opts: GenerateOptions): Promise<Resp
         role: m.role === "user" || m.role === "assistant" || m.role === "system" ? m.role : "user",
         content: m.content,
       })),
+      character: {
+        name: character.name,
+        description: character.description,
+        personality: character.personality,
+        scenario: character.scenario,
+        systemPrompt: sysPrompt,
+        exampleDialogue: character.exampleDialogue,
+      },
+      persona: persona
+        ? {
+            name: persona.name,
+            description: persona.description,
+            descriptionPosition: persona.descriptionPosition,
+          }
+        : undefined,
       provider: config.activeProvider,
       model: config.activeModel,
-      systemPrompt: systemPrompt || undefined,
       customBaseURL: config.activeBaseUrl || undefined,
+      thinkingMode: config.thinkingMode,
+      maxTokens: config.maxTokens,
       worldInfo: opts.worldInfo,
+      streamFormat: "text",
     }),
     signal,
   });

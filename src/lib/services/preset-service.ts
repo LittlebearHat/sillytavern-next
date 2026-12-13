@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { type TextGenSettings } from "@/types/textgen";
+import { createDefaultChatCompletionPreset } from "@/lib/chat-completion/preset";
 
 /**
  * 旧版 chat-completion 用的轻量 schema（兼容保留，仅类型导出，不再用于入参联合校验）
@@ -291,6 +292,19 @@ export const presetService = {
     const meta = resolveProviderApiType(apiType);
     const existing = await this.getByApiType(userId, meta.apiType);
     if (existing.length > 0) return 0;
+
+    // Chat Completion 默认内置预设
+    if (meta.apiType === "openai") {
+      await this.create(userId, {
+        name: "Default",
+        provider: "openai",
+        apiType: "openai",
+        settings: createDefaultChatCompletionPreset(),
+        isDefault: true,
+        isActive: true,
+      });
+      return 1;
+    }
 
     const names = listDefaultNames(apiType);
     let seeded = 0;

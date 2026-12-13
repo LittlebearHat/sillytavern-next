@@ -11,7 +11,7 @@ export async function GET(req: NextRequest) {
   const seed = req.nextUrl.searchParams.get("seed");
 
   // 首次访问对应列表时自动 seed 内置默认预设
-  const SEEDABLE = new Set(["textgenerationwebui", "instruct", "context", "sysprompt", "reasoning"]);
+  const SEEDABLE = new Set(["textgenerationwebui", "instruct", "context", "sysprompt", "reasoning", "openai"]);
   if (apiType && SEEDABLE.has(apiType) && seed !== "0") {
     await presetService.seedDefaultPresets(userId, apiType);
   }

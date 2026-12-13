@@ -2,6 +2,9 @@ import { auth } from "@/lib/auth";
 import { NextRequest } from "next/server";
 import { buildTextCompletionPayload, pickEndpointUrl } from "@/lib/textgen/build-payload";
 import { TEXTGEN_TYPES, type TextGenType, type TextGenSettings } from "@/types/textgen";
+import { worldInfoService } from "@/lib/services/worldinfo-service";
+import { getWorldInfoPrompt } from "@/lib/worldinfo/engine";
+import type { WorldInfoEntry, WorldInfoSettings } from "@/types";
 
 /**
  * 文本补全转发：
@@ -28,6 +31,13 @@ interface RequestBody {
   model?: string;
   stop?: string[];
   settings: Partial<TextGenSettings>;
+  worldInfo?: {
+    globalBookIds?: string[];
+    characterBookId?: string;
+    chatBookIds?: string[];
+    settings?: Record<string, unknown>;
+    chatTexts?: string[];
+  };
 }
 
 const DEFAULT_HEADERS: Record<string, string> = {
@@ -66,9 +76,39 @@ export async function POST(req: NextRequest) {
   const apiServer = body.apiServer.replace(/^https?:\/\/localhost/, "http://127.0.0.1");
   const url = pickEndpointUrl(body.apiType, apiServer);
 
+  // 可选 World Info 注入到 Text Completion prompt
+  let finalPrompt = body.prompt;
+  if (body.worldInfo && session.user.id) {
+    try {
+      const userId = session.user.id;
+      const collect = async (id?: string) => {
+        if (!id) return [] as WorldInfoEntry[];
+        const b = await worldInfoService.getById(id, userId);
+        return b ? (Object.values(b.entries) as WorldInfoEntry[]) : [];
+      };
+      const globalEntries: WorldInfoEntry[] = [];
+      for (const gid of body.worldInfo.globalBookIds ?? []) globalEntries.push(...(await collect(gid)));
+      const characterEntries = await collect(body.worldInfo.characterBookId);
+      const chatEntries: WorldInfoEntry[] = [];
+      for (const cid of body.worldInfo.chatBookIds ?? []) chatEntries.push(...(await collect(cid)));
+
+      const wi = getWorldInfoPrompt({
+        chat: body.worldInfo.chatTexts ?? [body.prompt.slice(-4000)],
+        settings: body.worldInfo.settings as Partial<WorldInfoSettings> | undefined,
+        sources: { global: globalEntries, character: characterEntries, chat: chatEntries },
+      });
+      if (wi.worldInfoBefore || wi.worldInfoAfter) {
+        const prefix = [wi.worldInfoBefore, wi.worldInfoAfter].filter(Boolean).join("\n");
+        finalPrompt = `${prefix}\n\n${finalPrompt}`;
+      }
+    } catch (e) {
+      console.warn("[TextGen] World Info 注入失败", e);
+    }
+  }
+
   const payload = buildTextCompletionPayload({
     apiType: body.apiType,
-    prompt: body.prompt,
+    prompt: finalPrompt,
     maxTokens: body.maxTokens ?? 512,
     settings: body.settings,
     model: body.model,

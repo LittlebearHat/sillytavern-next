@@ -103,6 +103,7 @@ export interface MessageExtra {
   type?: string;
   // Token / 推理
   token_count?: number;
+  finish_reason?: string;
   reasoning?: string;
   reasoning_duration?: number;
   reasoning_signature?: string;
@@ -260,10 +261,24 @@ export interface Chat {
 export interface ChatMetadata {
   note_prompt?: string;
   note_interval?: number;
+  /** 0=BEFORE_SCENARIO(legacy)/IN_PROMPT, 1=IN_CHAT(at depth), 2=BEFORE_SCENARIO */
   note_position?: number;
+  note_depth?: number;
+  /** 0=system, 1=user, 2=assistant */
+  note_role?: number;
   chat_scenario?: string;
   /** 聊天级世界书 ID 列表（优先级最高） */
   world_info_book_ids?: string[];
+  /** 聊天变量（供 {{getvar}} / {{setvar}} / MVU / TavernHelper 使用） */
+  variables?: Record<string, unknown>;
+  /** 世界书跨轮状态（sticky / cooldown / turn） */
+  world_info_buffer?: {
+    sticky: Record<string, number>;
+    cooldown: Record<string, number>;
+  };
+  /** 扩展自定义元数据（如摘要 summary 等） */
+  extensions?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 // ========================

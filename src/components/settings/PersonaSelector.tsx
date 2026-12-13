@@ -88,7 +88,7 @@ export function PersonaSelector() {
 
   const handleCreate = async () => {
     if (!formName.trim()) return;
-    await fetch("/api/personas", {
+    const res = await fetch("/api/personas", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -99,6 +99,13 @@ export function PersonaSelector() {
         depthRole: formRole,
       }),
     });
+    if (res.ok) {
+      const created = (await res.json()) as { id?: string };
+      // 新建人设且当前未启用任何 Persona 时自动激活，让 {{user}} 立刻生效
+      if (created?.id && !activePersona) {
+        await fetch(`/api/personas/${created.id}`, { method: "POST" });
+      }
+    }
     resetForm();
     setShowCreate(false);
     fetchPersonas();
@@ -197,8 +204,8 @@ export function PersonaSelector() {
           )}
         </div>
         <div className="flex-1 min-w-0 text-left">
-          <div className="text-[10px] text-muted-foreground leading-none mb-0.5">Persona</div>
-          <div className="text-xs font-medium truncate">{activePersona?.name || "未选择"}</div>
+          <div className="text-[10px] text-muted-foreground leading-none mb-0.5">主角名 / Persona</div>
+          <div className="text-xs font-medium truncate">{activePersona?.name || "User（点击改名）"}</div>
         </div>
         <ChevronDown size={12} className={cn("text-muted-foreground transition-transform", open && "rotate-180")} />
       </button>

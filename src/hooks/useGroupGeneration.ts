@@ -8,6 +8,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { useChatStore } from "@/stores/chat-store";
 import { useConnectionStore } from "@/lib/stores/connection-store";
+import { resolveEffectiveBaseUrl } from "@/lib/ai/connection-utils";
+import { useReadingStore } from "@/stores/reading-store";
 import { useFormattingStore } from "@/stores/formatting-store";
 import { useTextGenPresetStore } from "@/stores/textgen-preset-store";
 import { usePersonaStore } from "@/stores/persona-store";
@@ -135,7 +137,7 @@ export function useGroupGeneration() {
   const activeCategory = config.activeCategory;
   const activeProvider = config.activeProviders[activeCategory] ?? "openai";
   const activeModel = config.selectedModels[activeProvider] ?? "";
-  const activeBaseUrl = config.baseUrls[activeProvider] ?? "";
+  const activeBaseUrl = resolveEffectiveBaseUrl(activeProvider, config) ?? "";
 
   // ===== Helpers =====
   const getMembersForActivation = useCallback((): GroupMember[] => {
@@ -343,6 +345,8 @@ export function useGroupGeneration() {
           activeProvider,
           activeModel,
           activeBaseUrl,
+          thinkingMode: useReadingStore.getState().thinkingMode,
+          maxTokens: useReadingStore.getState().maxOutputTokens,
           textgenSettings: textgenSettings as unknown as Record<string, unknown>,
           formatting: config.formatting ?? DEFAULT_FORMATTING_GLOBAL,
           contextTpl,
@@ -511,6 +515,8 @@ export function useGroupGeneration() {
             activeProvider,
             activeModel,
             activeBaseUrl,
+          thinkingMode: useReadingStore.getState().thinkingMode,
+          maxTokens: useReadingStore.getState().maxOutputTokens,
             textgenSettings: textgenSettings as unknown as Record<string, unknown>,
             formatting: config.formatting ?? DEFAULT_FORMATTING_GLOBAL,
             contextTpl,

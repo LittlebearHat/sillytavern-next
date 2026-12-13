@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { Chat, ChatMessage, Character, MessageExtra, SwipeInfo } from "@/types";
+import { eventSource, event_types } from "@/lib/extensions/event-bus";
 
 /**
  * 生成优雅的默认 chat title：与 {角色名} · MM-DD HH:mm
@@ -178,20 +179,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!res.ok) throw new Error("Failed to create chat");
       const chat: Chat = await res.json();
 
-      // 如果角色有 firstMessage，添加为第一条消息
-      if (character.firstMessage?.trim()) {
+      // 如果角色有 firstMessage，添加为第一条消息（同时把 alternateGreetings 作为可切换的 swipes，对齐原版酒馆）
+      if (character.firstMessage?.trim() || (character.alternateGreetings?.length ?? 0) > 0) {
+        const firstText = character.firstMessage?.trim() || character.alternateGreetings?.[0] || "";
         const msgRes = await fetch(`/api/chats/${chat.id}/messages`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             name: character.name,
             isUser: false,
-            content: character.firstMessage,
+            content: firstText,
             role: "assistant",
           }),
         });
         if (msgRes.ok) {
-          const msg: ChatMessage = await msgRes.json();
+          let msg: ChatMessage = await msgRes.json();
+          const altList = (character.alternateGreetings ?? []).filter((g) => typeof g === "string" && g.trim());
+          if (altList.length > 0) {
+            const allGreetings = character.firstMessage?.trim()
+              ? [character.firstMessage, ...altList]
+              : altList;
+            const patchRes = await fetch(`/api/chats/${chat.id}/messages/${msg.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ swipes: allGreetings, swipeId: 0 }),
+            });
+            if (patchRes.ok) msg = await patchRes.json();
+          }
           chat.messages = [msg];
         }
       }
@@ -200,6 +214,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         currentChat: chat,
         currentCharacter: character,
       });
+      void eventSource.emit(event_types.CHAT_CHANGED, chat.id);
 
       // 刷新聊天列表
       get().loadChatsForCharacter(character.id);
@@ -215,6 +230,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!res.ok) throw new Error("Failed to load chat");
       const chat: Chat = await res.json();
       set({ currentChat: chat });
+      void eventSource.emit(event_types.CHAT_CHANGED, chat.id);
     } catch (error) {
       console.error("[chat-store] loadChat failed:", error);
     }

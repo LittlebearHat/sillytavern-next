@@ -126,6 +126,60 @@ function ensureMigrated() {
     if (!groupColNames.has("chat_metadata")) {
       sqlite.exec("ALTER TABLE groups ADD COLUMN chat_metadata text");
     }
+
+    // regex_scripts 表幂等创建
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS regex_scripts (
+      id text PRIMARY KEY NOT NULL,
+      user_id text NOT NULL REFERENCES users(id),
+      character_id text REFERENCES characters(id) ON DELETE CASCADE,
+      script_name text NOT NULL,
+      find_regex text NOT NULL,
+      replace_string text DEFAULT '',
+      trim_strings text DEFAULT '[]',
+      placement text DEFAULT '[2]',
+      disabled integer DEFAULT 0,
+      markdown_only integer DEFAULT 0,
+      prompt_only integer DEFAULT 0,
+      run_on_edit integer DEFAULT 0,
+      substitute_regex integer DEFAULT 0,
+      min_depth integer,
+      max_depth integer,
+      sort_order integer DEFAULT 0,
+      created_at integer,
+      updated_at integer
+    )`);
+
+    // quick_replies 表幂等创建
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS quick_replies (
+      id text PRIMARY KEY NOT NULL,
+      user_id text NOT NULL REFERENCES users(id),
+      character_id text REFERENCES characters(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      entries text NOT NULL DEFAULT '[]',
+      is_global integer DEFAULT 1,
+      enabled integer DEFAULT 1,
+      created_at integer,
+      updated_at integer
+    )`);
+
+    // extensions 表幂等创建
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS extensions (
+      id text PRIMARY KEY NOT NULL,
+      user_id text NOT NULL REFERENCES users(id),
+      name text NOT NULL,
+      display_name text NOT NULL,
+      version text DEFAULT '1.0.0',
+      author text DEFAULT '',
+      description text DEFAULT '',
+      source_url text DEFAULT '',
+      type text NOT NULL DEFAULT 'st_compat',
+      manifest text DEFAULT '{}',
+      install_path text DEFAULT '',
+      enabled integer DEFAULT 1,
+      settings text DEFAULT '{}',
+      installed_at integer,
+      updated_at integer
+    )`);
   } catch (fallbackErr) {
     console.error("[DB] fallback ALTER failed:", fallbackErr);
   }

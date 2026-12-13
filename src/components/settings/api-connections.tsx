@@ -5,7 +5,16 @@ import { useConnectionStore } from "@/lib/stores/connection-store";
 import { ConnectionStatusBadge } from "./connection-status";
 import { ModelSelector } from "./model-selector";
 import { ReverseProxyManager } from "./reverse-proxy";
-import { API_CATEGORY_LABELS, type ApiCategory, type ProviderRegistryEntry } from "@/types/api-connections";
+import {
+  normalizeApiKey,
+  normalizeBaseUrl,
+  resolveEffectiveBaseUrl,
+} from "@/lib/ai/connection-utils";
+import {
+  API_CATEGORY_LABELS,
+  type ApiCategory,
+  type ProviderRegistryEntry,
+} from "@/types/api-connections";
 
 const CATEGORY_IDS: ApiCategory[] = [
   "chat_completion",
@@ -13,6 +22,16 @@ const CATEGORY_IDS: ApiCategory[] = [
   "novelai",
   "ai_horde",
   "kobold_classic",
+];
+
+const NO_STATUS_CHECK_PROVIDERS = [
+  "anthropic",
+  "claude",
+  "ai21",
+  "vertexai",
+  "perplexity",
+  "zai",
+  "minimax",
 ];
 
 export function ApiConnections() {
@@ -48,7 +67,7 @@ export function ApiConnections() {
         setActiveProvider(config.activeCategory, providerId);
       }
     },
-    [providers, config.activeCategory, setActiveProvider]
+    [providers, config.activeCategory, setActiveProvider],
   );
 
   return (
@@ -107,9 +126,12 @@ export function ApiConnections() {
         </div>
       )}
 
-      {/* 配置表单 */}
+      {/* 配置表单：key 携带 configLoaded 确保 DB 设置加载后同步初始化 baseUrlInput */}
       {selectedProvider && (
-        <ProviderConfigForm key={selectedProvider.id} provider={selectedProvider} />
+        <ProviderConfigForm
+          key={`${selectedProvider.id}:${configLoaded ? "loaded" : "init"}`}
+          provider={selectedProvider}
+        />
       )}
     </div>
   );
@@ -127,10 +149,12 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
   const [showKey, setShowKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<"unknown" | "saved" | "none">("unknown");
   const [baseUrlInput, setBaseUrlInput] = useState(
-    config.baseUrls[provider.id] || provider.defaultBaseUrl || ""
+    config.baseUrls[provider.id] || provider.defaultBaseUrl || "",
   );
   const [testing, setTesting] = useState(false);
-  const [testMessage, setTestMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [testMessage, setTestMessage] = useState<{ type: "success" | "error"; text: string } | null>(
+    null,
+  );
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   useEffect(() => {
@@ -138,25 +162,27 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
       let cancelled = false;
       fetch(`/api/secrets?key=${provider.secretKey}`)
         .then((r) => r.json())
-        .then((data) => { if (!cancelled) setKeyStatus(data.exists ? "saved" : "none"); })
-        .catch(() => { if (!cancelled) setKeyStatus("none"); });
-      return () => { cancelled = true; };
+        .then((data) => {
+          if (!cancelled) setKeyStatus(data.exists ? "saved" : "none");
+        })
+        .catch(() => {
+          if (!cancelled) setKeyStatus("none");
+        });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [provider.id, provider.requiresApiKey, provider.secretKey]);
 
-  const NO_STATUS_CHECK_PROVIDERS = ["anthropic", "claude", "ai21", "vertexai", "perplexity", "zai", "minimax"];
-
-  const handleConnect = useCallback(async () => {
-    setTesting(true);
-    setTestMessage(null);
-    setConnectionStatus(provider.id, "connecting");
-
-    if (apiKey.trim() && (provider.requiresApiKey || provider.optionalApiKey)) {
+  /** 保存本次编辑的 API Key 与 Base URL，返回规范化后的实际值 */
+  const persistDraftInputs = useCallback(async () => {
+    const cleanKey = normalizeApiKey(apiKey);
+    if (cleanKey && (provider.requiresApiKey || provider.optionalApiKey)) {
       try {
         await fetch("/api/secrets", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key: provider.secretKey, value: apiKey }),
+          body: JSON.stringify({ key: provider.secretKey, value: cleanKey }),
         });
         setKeyStatus("saved");
       } catch (err) {
@@ -164,9 +190,29 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
       }
     }
 
-    if (baseUrlInput && baseUrlInput !== provider.defaultBaseUrl) {
-      setBaseUrl(provider.id, baseUrlInput);
+    const cleanUrl = normalizeBaseUrl(baseUrlInput);
+    if (provider.requiresBaseUrl) {
+      if (cleanUrl && cleanUrl !== baseUrlInput) {
+        setBaseUrlInput(cleanUrl);
+      }
+      if ((cleanUrl || "") !== (config.baseUrls[provider.id] || "")) {
+        setBaseUrl(provider.id, cleanUrl || "");
+      }
     }
+
+    const effectiveBaseUrl =
+      cleanUrl ||
+      resolveEffectiveBaseUrl(provider.id, config, undefined, provider.defaultBaseUrl);
+
+    return { cleanKey, effectiveBaseUrl };
+  }, [apiKey, baseUrlInput, config, provider, setBaseUrl]);
+
+  const handleConnect = useCallback(async () => {
+    setTesting(true);
+    setTestMessage(null);
+    setConnectionStatus(provider.id, "connecting");
+
+    const { cleanKey, effectiveBaseUrl } = await persistDraftInputs();
 
     if (NO_STATUS_CHECK_PROVIDERS.includes(provider.id)) {
       setConnectionStatus(provider.id, "connected");
@@ -181,21 +227,32 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           provider: provider.id,
-          apiKey: apiKey || undefined,
-          baseUrl: baseUrlInput || undefined,
+          apiKey: cleanKey || undefined,
+          baseUrl: effectiveBaseUrl || undefined,
         }),
       });
       const data = await res.json();
 
       if (data.success) {
         setConnectionStatus(provider.id, "connected");
-        if (data.models?.length) {
-          setConnectedModels(provider.id, data.models);
-          if (!config.selectedModels[provider.id]) {
-            setSelectedModel(provider.id, data.models[0]);
+        const modelList: string[] = Array.isArray(data.models) ? data.models : [];
+        if (modelList.length > 0) {
+          setConnectedModels(provider.id, modelList);
+          const currentSelected = config.selectedModels[provider.id];
+          if (!currentSelected || !modelList.includes(currentSelected)) {
+            setSelectedModel(provider.id, modelList[0]);
           }
+          setTestMessage({
+            type: "success",
+            text: `连接成功！已获取 ${modelList.length} 个可用模型（当前：${
+              currentSelected && modelList.includes(currentSelected)
+                ? currentSelected
+                : modelList[0]
+            }）。`,
+          });
+        } else {
+          setTestMessage({ type: "success", text: "连接成功！" });
         }
-        setTestMessage({ type: "success", text: "连接成功！已获取模型列表。" });
       } else {
         setConnectionStatus(provider.id, "error");
         setTestMessage({ type: "error", text: data.error || "连接失败，请检查配置。" });
@@ -209,11 +266,20 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
     } finally {
       setTesting(false);
     }
-  }, [provider, apiKey, baseUrlInput, config.selectedModels, setConnectionStatus, setConnectedModels, setSelectedModel, setBaseUrl]);
+  }, [
+    provider.id,
+    persistDraftInputs,
+    config.selectedModels,
+    setConnectionStatus,
+    setConnectedModels,
+    setSelectedModel,
+  ]);
 
   const handleTestMessage = useCallback(async () => {
     setTesting(true);
     setTestMessage(null);
+
+    const { cleanKey, effectiveBaseUrl } = await persistDraftInputs();
 
     try {
       const res = await fetch("/api/connections/test-message", {
@@ -221,8 +287,8 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           provider: provider.id,
-          baseUrl: baseUrlInput || undefined,
-          apiKey: apiKey || undefined,
+          baseUrl: effectiveBaseUrl || undefined,
+          apiKey: cleanKey || undefined,
           model: config.selectedModels[provider.id] || undefined,
         }),
       });
@@ -230,9 +296,14 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
 
       if (data.success) {
         setConnectionStatus(provider.id, "connected");
+        if (data.model && !config.selectedModels[provider.id]) {
+          setSelectedModel(provider.id, data.model);
+        }
         setTestMessage({
           type: "success",
-          text: `API 连接成功！${data.reply ? ` 回复: "${data.reply.slice(0, 50)}"` : ""}`,
+          text: `API 连接成功！${data.model ? ` [${data.model}]` : ""}${
+            data.reply ? ` 回复: "${String(data.reply).slice(0, 80)}"` : ""
+          }`,
         });
       } else {
         setConnectionStatus(provider.id, "error");
@@ -241,18 +312,25 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
           text: data.error || "无法获取回复，请检查连接设置和 API Key。",
         });
       }
-    } catch {
+    } catch (err) {
       setConnectionStatus(provider.id, "error");
       setTestMessage({
         type: "error",
-        text: "无法获取回复，请检查连接设置和 API Key。",
+        text: err instanceof Error ? err.message : "无法获取回复，请检查连接设置和 API Key。",
       });
     } finally {
       setTesting(false);
     }
-  }, [provider.id, baseUrlInput, apiKey, config.selectedModels, setConnectionStatus]);
+  }, [
+    provider.id,
+    persistDraftInputs,
+    config.selectedModels,
+    setConnectionStatus,
+    setSelectedModel,
+  ]);
 
-  const hasAdvanced = provider.requiresBaseUrl || provider.supportsReverseProxy || (provider.extraFields && provider.extraFields.length > 0);
+  const hasAdvanced =
+    provider.supportsReverseProxy || (provider.extraFields && provider.extraFields.length > 0);
 
   return (
     <div className="bg-card border border-border rounded-lg p-4 space-y-4">
@@ -262,13 +340,44 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
           基本配置
         </h3>
 
+        {/* 需要自定义 Base URL 的提供商（如 Custom/vLLM/Ollama/llama.cpp）直接放在基本配置中 */}
+        {provider.requiresBaseUrl && (
+          <div className="space-y-1">
+            <h4 className="text-sm font-medium">
+              {provider.id === "custom" ? "自定义端点 (Base URL)" : "API 地址"}
+            </h4>
+            <input
+              type="text"
+              value={baseUrlInput}
+              onChange={(e) => {
+                setBaseUrlInput(e.target.value);
+                setTestMessage(null);
+              }}
+              placeholder={
+                provider.baseUrlPlaceholder || provider.defaultBaseUrl || "http://127.0.0.1:8000/v1"
+              }
+              className="w-full bg-background border border-input rounded px-3 py-2 text-sm focus:border-primary focus:outline-none"
+            />
+            {provider.id === "custom" && (
+              <p className="text-xs text-muted-foreground">
+                填写到 <code className="bg-muted px-1 rounded">/v1</code> 为止（例如{" "}
+                <code className="bg-muted px-1 rounded">http://host:port/v1</code>），系统会自动拼接{" "}
+                <code className="bg-muted px-1 rounded">/models</code> 与{" "}
+                <code className="bg-muted px-1 rounded">/chat/completions</code>。
+              </p>
+            )}
+          </div>
+        )}
+
         {/* API Key */}
         {(provider.requiresApiKey || provider.optionalApiKey) && (
           <div className="space-y-1.5">
             <div className="flex items-baseline gap-2">
               <h4 className="text-sm font-medium">
                 API 密钥
-                <span className="ml-1 text-xs text-muted-foreground font-normal">({provider.name})</span>
+                <span className="ml-1 text-xs text-muted-foreground font-normal">
+                  ({provider.name})
+                </span>
               </h4>
               {provider.optionalApiKey && (
                 <span className="text-xs text-muted-foreground">（可选）</span>
@@ -289,8 +398,11 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
                 <input
                   type={showKey ? "text" : "password"}
                   value={apiKey}
-                  onChange={(e) => { setApiKey(e.target.value); setTestMessage(null); }}
-                  placeholder={keyStatus === "saved" ? "••••••••• (已保存)" : "输入 API Key…"}
+                  onChange={(e) => {
+                    setApiKey(e.target.value);
+                    setTestMessage(null);
+                  }}
+                  placeholder={keyStatus === "saved" ? "••••••••• (已保存)" : "输入 API Key / Token…"}
                   className="w-full bg-background border border-input rounded px-3 py-2 text-sm focus:border-primary focus:outline-none pr-14"
                 />
                 <button
@@ -323,14 +435,14 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
             </div>
             {keyStatus === "saved" && !apiKey && (
               <p className="text-xs text-muted-foreground">
-                出于隐私保护，连接后密钥不再显示。输入新密钥可替换旧密钥。
+                出于隐私保护，连接后密钥不再显示。输入新密钥可替换旧密钥（若粘贴了 Bearer 前缀会自动清理）。
               </p>
             )}
           </div>
         )}
 
         {/* 模型选择 */}
-        <ModelSelector provider={provider} />
+        <ModelSelector provider={provider} baseUrlOverride={baseUrlInput} />
       </div>
 
       {/* ===== 高级配置（可折叠） ===== */}
@@ -349,33 +461,6 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
               {/* 反向代理 */}
               {provider.supportsReverseProxy && (
                 <ReverseProxyManager providerId={provider.id} />
-              )}
-
-              {/* Base URL */}
-              {provider.requiresBaseUrl && (
-                <div className="space-y-1">
-                  <h4 className="text-sm font-medium">
-                    {provider.id === "custom" ? "自定义端点 (Base URL)" : "API 地址"}
-                  </h4>
-                  {provider.defaultBaseUrl && (
-                    <p className="text-xs text-muted-foreground">
-                      示例: {provider.defaultBaseUrl}
-                    </p>
-                  )}
-                  <input
-                    type="text"
-                    value={baseUrlInput}
-                    onChange={(e) => { setBaseUrlInput(e.target.value); setTestMessage(null); }}
-                    placeholder={provider.defaultBaseUrl || "http://127.0.0.1:5001/v1"}
-                    className="w-full bg-background border border-input rounded px-3 py-2 text-sm focus:border-primary focus:outline-none"
-                  />
-                  {provider.id === "custom" && (
-                    <p className="text-xs text-muted-foreground">
-                      连不上？试试末尾加 <code className="bg-muted px-1 rounded">/v1</code>。
-                      系统会自动拼接 <code className="bg-muted px-1 rounded">/chat/completions</code>。
-                    </p>
-                  )}
-                </div>
               )}
 
               {/* 额外字段 */}
@@ -423,7 +508,7 @@ function ProviderConfigForm({ provider }: { provider: ProviderRegistryEntry }) {
       {/* 连接结果提示 */}
       {testMessage && (
         <div
-          className={`flex items-start gap-2 text-sm px-3 py-2 rounded-md ${
+          className={`flex items-start gap-2 text-sm px-3 py-2 rounded-md break-words ${
             testMessage.type === "success"
               ? "bg-green-500/10 text-green-600 dark:text-green-400 border border-green-500/30"
               : "bg-destructive/10 text-destructive border border-destructive/30"

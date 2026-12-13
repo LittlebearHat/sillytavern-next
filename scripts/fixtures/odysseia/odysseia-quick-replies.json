@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "name": "【类脑】跑团与状态栏快捷指令",
+  "qrList": [
+    {
+      "id": 1,
+      "label": "⚔️ 技能检定",
+      "title": "掷 1d20 并写入变量",
+      "message": "/roll 1d20 | /setvar key=stat_data.last_check {{pipe}} | /echo 检定值: {{pipe}}"
+    },
+    {
+      "id": 2,
+      "label": "❤️ 增加好感",
+      "title": "好感度 +5",
+      "message": "/addvar key=stat_data.affection 5 | /echo 当前好感: {{pipe}}"
+    }
+  ]
+}

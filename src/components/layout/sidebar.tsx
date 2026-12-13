@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import Link from "next/link";
-import { MessageSquare, Users, Settings, BookOpen, Sliders, Wand2, PanelLeftClose, PanelLeft, Plus, Trash2, Pencil, ChevronDown, Search, GitBranch, UsersRound } from "lucide-react";
+import { MessageSquare, Users, Settings, BookOpen, Sliders, Wand2, PanelLeftClose, PanelLeft, Plus, Trash2, Pencil, ChevronDown, Search, GitBranch, UsersRound, Layers, Regex, Puzzle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { PersonaSelector } from "@/components/settings/PersonaSelector";
@@ -30,6 +30,9 @@ const navItems = [
   { icon: Users, label: "角色管理", href: "/characters" },
   { icon: UsersRound, label: "群组聊天", href: "/groups" },
   { icon: BookOpen, label: "世界设定", href: "/world-info" },
+  { icon: Layers, label: "对话预设", href: "/presets" },
+  { icon: Regex, label: "正则脚本", href: "/regex" },
+  { icon: Puzzle, label: "插件扩展", href: "/extensions" },
   { icon: Sliders, label: "文本补全", href: "/textgen-presets" },
   { icon: Wand2, label: "高级格式化", href: "/advanced-formatting" },
   { icon: Settings, label: "API 连接配置", href: "/settings" },

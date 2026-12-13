@@ -1,61 +1,211 @@
 @import "tailwindcss";
 
 @theme {
-  --color-background: oklch(0.145 0 0);
-  --color-foreground: oklch(0.985 0 0);
-  --color-card: oklch(0.205 0 0);
-  --color-card-foreground: oklch(0.985 0 0);
-  --color-popover: oklch(0.205 0 0);
-  --color-popover-foreground: oklch(0.985 0 0);
-  --color-primary: oklch(0.708 0.165 254);
-  --color-primary-foreground: oklch(0.985 0 0);
-  --color-secondary: oklch(0.269 0 0);
-  --color-secondary-foreground: oklch(0.985 0 0);
-  --color-muted: oklch(0.269 0 0);
-  --color-muted-foreground: oklch(0.708 0 0);
-  --color-accent: oklch(0.269 0 0);
-  --color-accent-foreground: oklch(0.985 0 0);
-  --color-destructive: oklch(0.596 0.245 27.325);
-  --color-destructive-foreground: oklch(0.985 0 0);
-  --color-border: oklch(0.3 0 0);
-  --color-input: oklch(0.3 0 0);
-  --color-ring: oklch(0.708 0.165 254);
-  --color-sidebar: oklch(0.175 0 0);
-  --color-sidebar-foreground: oklch(0.9 0 0);
-  --radius-sm: 0.25rem;
-  --radius-md: 0.375rem;
-  --radius-lg: 0.5rem;
-  --radius-xl: 0.75rem;
+  /* 默认：午夜酒馆 (Tavern Nocturne) — 暖炭基底 + 柔和象牙白墨色 + 琥珀金强调 */
+  --color-background: #141210;
+  --color-foreground: #ebe5dc;
+  --color-card: #1d1a16;
+  --color-card-foreground: #ebe5dc;
+  --color-popover: #211d18;
+  --color-popover-foreground: #ebe5dc;
+  --color-primary: #dfa457;
+  --color-primary-foreground: #19140d;
+  --color-secondary: #2a241e;
+  --color-secondary-foreground: #e5ddd2;
+  --color-muted: #26211c;
+  --color-muted-foreground: #a59b8e;
+  --color-accent: #2e2720;
+  --color-accent-foreground: #f2ece3;
+  --color-destructive: #dc5252;
+  --color-destructive-foreground: #fff5f5;
+  --color-border: #332c24;
+  --color-input: #362e26;
+  --color-ring: #dfa457;
+  --color-sidebar: #110f0d;
+  --color-sidebar-foreground: #dcd5ca;
+  --radius-sm: 0.3rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+}
+
+:root {
+  --rp-font-size: 17px;
+  --rp-line-height: 1.9;
+  --rp-max-width: 920px;
+  --rp-font-family: "PingFang SC", "Microsoft YaHei UI", "Hiragino Sans GB", "Noto Sans SC", "Inter", system-ui, sans-serif;
+  --rp-dialogue-color: #f6d59f;
+  --rp-narration-color: #b7aba0;
+  --rp-story-card-bg: rgba(31, 27, 23, 0.82);
+  --rp-story-card-border: rgba(223, 164, 87, 0.14);
+  --rp-user-card-bg: rgba(223, 164, 87, 0.09);
+  --rp-user-card-border: rgba(223, 164, 87, 0.25);
+}
+
+/* 主题 2：深海墨蓝 (Ink Twilight) */
+:root[data-reading-theme="twilight"] {
+  --color-background: #0e141f;
+  --color-foreground: #e4ebf5;
+  --color-card: #151e2d;
+  --color-card-foreground: #e4ebf5;
+  --color-popover: #192436;
+  --color-popover-foreground: #e4ebf5;
+  --color-primary: #72aef8;
+  --color-primary-foreground: #091321;
+  --color-secondary: #1e2a3e;
+  --color-secondary-foreground: #dce6f5;
+  --color-muted: #1b2537;
+  --color-muted-foreground: #92a4be;
+  --color-accent: #223047;
+  --color-accent-foreground: #edf3fc;
+  --color-border: #27364e;
+  --color-input: #2b3b55;
+  --color-ring: #72aef8;
+  --color-sidebar: #0b1019;
+  --color-sidebar-foreground: #ced9ea;
+  --rp-dialogue-color: #b8dcff;
+  --rp-narration-color: #9ab0cc;
+  --rp-story-card-bg: rgba(21, 30, 45, 0.84);
+  --rp-story-card-border: rgba(114, 174, 248, 0.14);
+  --rp-user-card-bg: rgba(114, 174, 248, 0.09);
+  --rp-user-card-border: rgba(114, 174, 248, 0.26);
+}
+
+/* 主题 3：暗夜绯红 (Velvet Crimson) */
+:root[data-reading-theme="velvet"] {
+  --color-background: #150f13;
+  --color-foreground: #f0e6ec;
+  --color-card: #20161c;
+  --color-card-foreground: #f0e6ec;
+  --color-popover: #261a21;
+  --color-popover-foreground: #f0e6ec;
+  --color-primary: #e57a9c;
+  --color-primary-foreground: #1f0c13;
+  --color-secondary: #2e2029;
+  --color-secondary-foreground: #ebd9e3;
+  --color-muted: #291c24;
+  --color-muted-foreground: #b299a7;
+  --color-accent: #362430;
+  --color-accent-foreground: #f8edf3;
+  --color-border: #3d2835;
+  --color-input: #422c39;
+  --color-ring: #e57a9c;
+  --color-sidebar: #110c0f;
+  --color-sidebar-foreground: #dfcfd8;
+  --rp-dialogue-color: #fbc4d5;
+  --rp-narration-color: #bba1af;
+  --rp-story-card-bg: rgba(33, 22, 29, 0.84);
+  --rp-story-card-border: rgba(229, 122, 156, 0.16);
+  --rp-user-card-bg: rgba(229, 122, 156, 0.1);
+  --rp-user-card-border: rgba(229, 122, 156, 0.28);
+}
+
+/* 主题 4：柔光书卷 (Warm Parchment) */
+:root[data-reading-theme="parchment"] {
+  --color-background: #f3ede2;
+  --color-foreground: #2b241d;
+  --color-card: #faf6ef;
+  --color-card-foreground: #2b241d;
+  --color-popover: #fcf9f4;
+  --color-popover-foreground: #2b241d;
+  --color-primary: #9e5a23;
+  --color-primary-foreground: #fffaf3;
+  --color-secondary: #e9e0d2;
+  --color-secondary-foreground: #332a21;
+  --color-muted: #ece4d7;
+  --color-muted-foreground: #736556;
+  --color-accent: #e4d9c8;
+  --color-accent-foreground: #241d17;
+  --color-border: #dcd0be;
+  --color-input: #d5c7b2;
+  --color-ring: #9e5a23;
+  --color-sidebar: #ebe3d5;
+  --color-sidebar-foreground: #3a3026;
+  --rp-dialogue-color: #7c3b10;
+  --rp-narration-color: #6b5d4f;
+  --rp-story-card-bg: rgba(252, 249, 243, 0.92);
+  --rp-story-card-border: rgba(158, 90, 35, 0.16);
+  --rp-user-card-bg: rgba(158, 90, 35, 0.08);
+  --rp-user-card-border: rgba(158, 90, 35, 0.24);
 }
 
 body {
-  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-family: "PingFang SC", "Microsoft YaHei UI", "Inter", system-ui, -apple-system, sans-serif;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 小说 / 文字游戏阅读区核心排版 */
+.rp-prose {
+  font-family: var(--rp-font-family);
+  font-size: var(--rp-font-size);
+  line-height: var(--rp-line-height);
+  letter-spacing: 0.015em;
+  color: var(--color-foreground);
+}
+
+.rp-prose p {
+  margin-top: 0.85em;
+  margin-bottom: 0.85em;
+}
+
+.rp-prose p:first-child {
+  margin-top: 0;
+}
+
+.rp-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.rp-prose em {
+  color: var(--rp-narration-color);
+  font-style: italic;
+}
+
+.rp-prose strong {
+  color: var(--color-foreground);
+  font-weight: 600;
+}
+
+/* 对话引号高亮（显著提升长篇中文对话与旁白的可扫读性） */
+.rp-dialogue {
+  color: var(--rp-dialogue-color);
+}
+
+.rp-story-card {
+  background: var(--rp-story-card-bg);
+  border-color: var(--rp-story-card-border);
+}
+
+.rp-user-card {
+  background: var(--rp-user-card-bg);
+  border-color: var(--rp-user-card-border);
 }
 
 /* 自定义滚动条 */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: oklch(0.175 0 0);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: oklch(0.35 0 0);
-  border-radius: 4px;
+  background: color-mix(in srgb, var(--color-muted-foreground) 30%, transparent);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: oklch(0.45 0 0);
+  background: color-mix(in srgb, var(--color-muted-foreground) 55%, transparent);
 }
 
 /* 流式打字机淡入动画 */
 @keyframes streamFadeIn {
   from {
     opacity: 0;
-    transform: translateY(2px);
+    transform: translateY(3px);
   }
   to {
     opacity: 1;
@@ -64,7 +214,7 @@ body {
 }
 
 .animate-stream-in {
-  animation: streamFadeIn 0.15s ease-out both;
+  animation: streamFadeIn 0.18s ease-out both;
 }
 
 /* 流式光标闪烁 */

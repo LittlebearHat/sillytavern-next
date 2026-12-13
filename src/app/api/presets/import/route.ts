@@ -5,6 +5,7 @@ import { settings as settingsTable } from "@/lib/db/schema";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import type { UserConnectionConfig } from "@/types/api-connections";
+import { isChatCompletionPreset, normalizeChatCompletionPreset } from "@/lib/chat-completion/preset";
 import { NextRequest } from "next/server";
 
 /**
@@ -47,6 +48,7 @@ function isSrw(d: Record<string, unknown>): boolean {
 }
 
 function detectApiType(d: Record<string, unknown>): string | null {
+  if (isChatCompletionPreset(d)) return "openai";
   if (isInstruct(d)) return "instruct";
   if (isContext(d)) return "context";
   if (isReasoning(d)) return "reasoning";
@@ -178,13 +180,17 @@ export async function POST(req: NextRequest) {
 
   const presetName =
     typeof data.name === "string" && data.name ? data.name : fileName;
-  await presetService.create(userId, {
+  const normalizedSettings =
+    single === "openai" ? normalizeChatCompletionPreset(data) : data;
+  const created = await presetService.create(userId, {
     name: presetName,
     provider: single === "textgenerationwebui" ? "textgen" : single,
     apiType: single,
-    settings: data,
+    settings: normalizedSettings,
   });
   return Response.json({
+    id: created.id,
+    preset: created,
     imported: [{ apiType: single, name: presetName, ok: true }],
   });
 }

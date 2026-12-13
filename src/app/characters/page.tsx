@@ -9,6 +9,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { BackButton } from "@/components/ui/back-button";
 import { TagFilter } from "@/components/characters/TagFilter";
+import { toast } from "@/stores/ui-store";
 import { cn } from "@/lib/utils";
 
 interface CharacterItem {
@@ -103,8 +104,21 @@ export default function CharactersPage() {
       formData.append("file", file);
       try {
         const res = await fetch("/api/characters/import", { method: "POST", body: formData });
-        if (!res.ok) { const err = await res.json(); alert(`导入失败: ${err.error}`); }
-      } catch (err) { console.error("Import error:", err); }
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          toast.error(`导入失败 (${file.name}): ${data.error || "未知错误"}`);
+        } else {
+          const extras: string[] = [];
+          if (data.importedWorldInfoId) extras.push("自动挂载内嵌世界书");
+          if (data.importedRegexCount > 0) extras.push(`导入 ${data.importedRegexCount} 条角色正则`);
+          toast.success(
+            `已导入角色「${data.name ?? file.name}」${extras.length ? `（${extras.join(" · ")}）` : ""}`,
+          );
+        }
+      } catch (err) {
+        console.error("Import error:", err);
+        toast.error(`导入异常: ${file.name}`);
+      }
     }
     fetchCharacters();
     e.target.value = "";
@@ -164,10 +178,10 @@ export default function CharactersPage() {
             <Button variant={bulkMode ? "secondary" : "ghost"} size="icon" className="h-8 w-8" onClick={() => { setBulkMode(!bulkMode); setSelected(new Set()); }} title="批量编辑">
               <Check size={16} />
             </Button>
-            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => importRef.current?.click()} title="导入角色卡">
+            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => importRef.current?.click()} title="导入角色卡 (.png / .json / .charx)">
               <Upload size={16} />
             </Button>
-            <input ref={importRef} type="file" hidden accept=".png,.json" multiple onChange={handleImport} />
+            <input ref={importRef} type="file" hidden accept=".png,.json,.charx" multiple onChange={handleImport} />
             <Button size="sm" onClick={() => router.push("/characters/new")}>
               <Plus size={14} className="mr-1" /> 新建
             </Button>

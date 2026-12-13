@@ -13,7 +13,8 @@
     "setup": "tsx scripts/start.ts",
     "start:fresh": "rm -rf data/*.db data/*.db-shm data/*.db-wal && npm run setup",
     "lint": "eslint",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:ecosystem": "tsx scripts/test-ecosystem.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.77",
